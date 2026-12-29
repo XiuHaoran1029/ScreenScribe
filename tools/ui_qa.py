@@ -21,8 +21,11 @@ from screenscribe.ui.main_window import MainWindow
 from screenscribe.ui.settings_dialog import SettingsDialog
 import winsound
 
+ASR_KEY = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+if not ASR_KEY:
+    raise SystemExit("请先设置环境变量 DASHSCOPE_API_KEY（云端语音识别 Key）再运行本测试")
 cfg0 = AppConfig(provider="自定义", base_url=mock.base_url, model="mock-chat", api_key=mock.api_key,
-                 remember_key=True, language="zh", threads=4)
+                 remember_key=True, asr_api_key=ASR_KEY, asr_remember_key=True)
 cfg0.save()
 app = QApplication([sys.argv[0]])
 apply_theme(app)
@@ -53,9 +56,8 @@ def shot(name):
     win.grab().save(str(p), "PNG")
     print("SHOT", name, flush=True)
 
-assert pump_until(lambda: win.engine_ready, 12), "model not loaded"
-pump(0.3); shot("qa_empty.png")
-print("STATE ready:", win.engine_ready, "sources:", len(win._sources), flush=True)
+pump(0.6); shot("qa_empty.png")
+print("STATE cloud ready:", win._asr_ready(), "| state:", win.state_label.text(), "| sources:", len(win._sources), flush=True)
 
 # 开始聆听并播放测试语音
 win.primary_btn.click()
@@ -65,12 +67,12 @@ def play():
     winsound.PlaySound(str(ROOT / ".cache" / "test_zh.wav"), winsound.SND_FILENAME)
     done.set()
 threading.Thread(target=play, daemon=True).start()
-pump(6.6); shot("qa_live.png")
-print("LIVE rows:", len(win.session.sentences if win.session else []), "partial:", win.transcript_view.live_row._text[:40], flush=True)
+pump(6.8); shot("qa_live.png")
+print("LIVE rows:", len(win.session.sentences if win.session else []), "state:", win.state_label.text(), flush=True)
 assert pump_until(done.is_set, 20), "playback not done"
-pump(1.6)
+pump(1.8)
 win.primary_btn.click()
-assert pump_until(lambda: (not win.listening and not win._stopping and not win._starting), 14), "stop timeout"
+assert pump_until(lambda: (not win.listening and not win._stopping and not win._starting), 25), "stop timeout"
 pump(0.3); shot("qa_transcript.png")
 n = len(win.session.sentences) if win.session else 0
 print("STOPPED sentences:", n, "duration:", round(win.session.duration, 2) if win.session else None, flush=True)
@@ -131,9 +133,13 @@ pump(0.4)
 print("SETTINGS:", dlg_result, flush=True)
 raw_cfg = (profile / "config" / "config.json").read_text(encoding="utf-8")
 assert mock.api_key not in raw_cfg, "plaintext key leaked to config"
-assert "api_key_enc" in raw_cfg and raw_cfg.count("api_key_enc") == 1
+raw_data = json.loads(raw_cfg)
+assert raw_data.get("api_key_enc") and raw_data.get("asr_api_key_enc"), "both keys should be encrypted on disk"
+assert "api_key" not in raw_data and "asr_api_key" not in raw_data, "no plaintext key fields"
+assert "asr_api_key_enc" in raw_cfg and ASR_KEY not in raw_cfg, "ASR key encrypted in config"
 cfg_back = AppConfig.load()
 assert cfg_back.api_key == mock.api_key, "dpapi load mismatch"
+assert cfg_back.asr_api_key == ASR_KEY, "ASR dpapi load mismatch"
 print("CONFIG OK: encrypted key roundtrip, plaintext absent; files:", sorted(p.name for p in sess_dir.iterdir()), flush=True)
 
 win.close(); pump(0.8)

@@ -35,9 +35,9 @@ def main() -> int:
     shutil.copytree(src, staging)
     shutil.copy2(ROOT / "README.md", staging / "README.md")
     shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", staging / "THIRD_PARTY_NOTICES.md")
-    shots = ROOT / "docs" / "screenshots"
-    if shots.is_dir():
-        shutil.copytree(shots, staging / "docs" / "screenshots", dirs_exist_ok=True)
+    docs_dir = ROOT / "docs"
+    if docs_dir.is_dir():
+        shutil.copytree(docs_dir, staging / "docs", dirs_exist_ok=True)
     # 清理可能的缓存文件，避免把无关内容带入交付包
     for pattern in ("**/__pycache__", "**/*.pyc", "**/.DS_Store"):
         for p in staging.glob(pattern):

@@ -19,14 +19,16 @@ from screenscribe.store import TranscriptSession, save_session
 from screenscribe.ui.theme import apply_theme
 from screenscribe.ui.main_window import MainWindow
 
-base = TranscriptSession.new("系统声音 · 测试输出", "zh")
+HAS_ASR = bool(os.environ.get("DASHSCOPE_API_KEY", "").strip())
+base = TranscriptSession.new("系统声音 · 测试输出")
 base.id = "20990101_120000"
 for i, t in enumerate(["大家好，欢迎收听今天的课程。", "今天我们来聊一聊人工智能在语音识别领域的应用。", "首先，请大家看屏幕上的第一张幻灯片。"]):
     base.add_sentence(Sentence(0.5 + i * 4.2, 4.0 + i * 4.2, t))
 base.notes = ""
 save_session(base)
 cfg = AppConfig(provider="自定义", base_url=mock.base_url, model="mock-chat", api_key=mock.api_key,
-                remember_key=True, language="zh", threads=4, last_session_id=base.id)
+                remember_key=True, asr_api_key=os.environ.get("DASHSCOPE_API_KEY", "").strip(),
+                asr_remember_key=True, last_session_id=base.id)
 cfg.save()
 sess_dir = profile / "documents" / "sessions"
 
@@ -73,9 +75,7 @@ def schedule_confirm(text, delay=250):
 
 def open_window():
     w = MainWindow(AppConfig.load())
-    w.resize(1320, 860); w.show(); w.raise_(); w.activateWindow(); pump(0.2)
-    assert pump_until(lambda: w.engine_ready, 15), "model not ready"
-    pump(0.3)
+    w.resize(1320, 860); w.show(); w.raise_(); w.activateWindow(); pump(0.5)
     return w
 
 win = open_window()
@@ -154,23 +154,26 @@ try:
     assert win.notes_view.has_notes() and not win.notes_view.error_label.isVisible()
     print("6 RETRY OK", flush=True)
 
-    # --- 7. 开始新一轮：取消，再确认 ---
-    st = schedule_confirm("取消")
-    win.primary_btn.click(); pump(0.4)
-    assert st["clicked"] == "取消" and win.session.id == base.id and not win.listening
-    st = schedule_confirm("开始新一轮")
-    win.primary_btn.click()
-    assert pump_until(lambda: win.listening, 6), "new round not listening"
-    assert win.session.id != base.id and len(win.transcript_view.rows) == 0
-    new_id = win.session.id
-    print("7 NEW ROUND OK:", new_id, "listening", win.listening, flush=True)
-    pump(0.9)
-    win.primary_btn.click()  # stop
-    assert pump_until(lambda: (not win.listening and not win._stopping and not win._starting), 14), "stop timeout"
-    pump(0.4)
-    assert win.session is None and win.transcript_view.empty.isVisible(), f"empty round not cleaned: {win.session}"
-    assert (sess_dir / f"{base.id}_笔记.md").is_file(), "old archive lost"
-    print("7 EMPTY ROUND DISCARDED OK; old archive kept:", (sess_dir / f"{base.id}_笔记.md").name, flush=True)
+    if HAS_ASR:
+        # --- 7. 开始新一轮：取消，再确认 ---
+        st = schedule_confirm("取消")
+        win.primary_btn.click(); pump(0.4)
+        assert st["clicked"] == "取消" and win.session.id == base.id and not win.listening
+        st = schedule_confirm("开始新一轮")
+        win.primary_btn.click()
+        assert pump_until(lambda: win.listening, 6), "new round not listening"
+        assert win.session.id != base.id and len(win.transcript_view.rows) == 0
+        new_id = win.session.id
+        print("7 NEW ROUND OK:", new_id, "listening", win.listening, flush=True)
+        pump(0.9)
+        win.primary_btn.click()  # stop
+        assert pump_until(lambda: (not win.listening and not win._stopping and not win._starting), 14), "stop timeout"
+        pump(0.4)
+        assert win.session is None and win.transcript_view.empty.isVisible(), f"empty round not cleaned: {win.session}"
+        assert (sess_dir / f"{base.id}_笔记.md").is_file(), "old archive lost"
+        print("7 EMPTY ROUND DISCARDED OK; old archive kept:", (sess_dir / f"{base.id}_笔记.md").name, flush=True)
+    else:
+        print("7 NEW ROUND SKIPPED (no DASHSCOPE_API_KEY)", flush=True)
 finally:
     win.close(); pump(0.8)
 
@@ -182,16 +185,12 @@ try:
     assert len(win2.transcript_view.rows) == 3
     print("8 REOPEN RESTORE OK:", win2.session.id, "notes", len(win2.session.notes), flush=True)
 
-    # --- 9. 切换语言触发重载，再切回 ---
-    idx_auto = win2.lang_combo.findData("auto")
-    win2.lang_combo.setCurrentIndex(idx_auto)
-    assert pump_until(lambda: (not win2._loading_engine and win2.engine_ready and win2.engine is not None and win2.engine.language == "auto"), 15), "reload auto failed"
-    assert win2.cfg.language == "auto" and win2.session is not None
-    print("9 LANGUAGE RELOAD OK: engine.language =", win2.engine.language, flush=True)
-    idx_zh = win2.lang_combo.findData("zh")
-    win2.lang_combo.setCurrentIndex(idx_zh)
-    assert pump_until(lambda: (not win2._loading_engine and win2.engine_ready and win2.engine is not None and win2.engine.language == "zh"), 15), "reload zh failed"
-    pump(0.3)
+    # --- 9. 云端识别模型展示与就绪状态 ---
+    from screenscribe.config import ASR_DEFAULT_MODEL
+    assert win2.asr_model_chip.text() == ASR_DEFAULT_MODEL
+    assert win2._asr_ready() == HAS_ASR, (win2._asr_ready(), HAS_ASR)
+    assert ("已就绪" in win2.state_label.text()) == HAS_ASR, win2.state_label.text()
+    print("9 CLOUD ASR STATE OK: chip =", win2.asr_model_chip.text(), "| ready =", HAS_ASR, "| state =", win2.state_label.text(), flush=True)
 
     # --- 10. 刷新音源保持选择 ---
     before = win2._current_source().key if win2._current_source() else None

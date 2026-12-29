@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import os
 import threading
 from pathlib import Path
 
@@ -14,10 +15,10 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME, APP_NAME_EN, __version__
-from ..asr import LANG_LABELS, Sentence, StreamingEngine, format_timestamp
+from ..asr import CloudStreamingEngine, Sentence, format_timestamp
 from ..audio import AudioSource, list_sources
-from ..config import AppConfig
-from ..paths import asset_path, documents_dir, find_models_dir, session_dir
+from ..config import ASR_DEFAULT_MODEL, AppConfig
+from ..paths import asset_path, documents_dir, session_dir
 from ..store import (
     TranscriptSession, format_chinese_datetime, load_session, notes_export_markdown,
     save_session, transcript_markdown,
@@ -51,12 +52,8 @@ class MainWindow(QMainWindow):
     def __init__(self, cfg: AppConfig):
         super().__init__()
         self.cfg = cfg
-        self.models_dir = find_models_dir()
-        self.engine: StreamingEngine | None = None
-        self.engine_ready = False
+        self.engine: CloudStreamingEngine | None = None
         self.engine_gen = 0
-        self._loading_engine = False
-        self._first_model_loaded = False
 
         self.listening = False
         self._starting = False
@@ -101,8 +98,8 @@ class MainWindow(QMainWindow):
         self._update_tabs()
         self._update_actions()
         self._update_notes_empty()
-
-        QTimer.singleShot(120, self._load_engine)
+        self._update_asr_labels()
+        self._set_idle_state()
 
     # =====================================================================
     # 构建界面
@@ -173,18 +170,17 @@ class MainWindow(QMainWindow):
         side.addLayout(src_row)
         side.addSpacing(12)
 
-        cap2 = QLabel("识 别 语 言", rail)
+        cap2 = QLabel("云 端 识 别", rail)
         cap2.setObjectName("RailSection")
         side.addWidget(cap2)
         side.addSpacing(7)
-        self.lang_combo = QComboBox(rail)
-        self.lang_combo.setCursor(Qt.PointingHandCursor)
-        for code, label in LANG_LABELS.items():
-            self.lang_combo.addItem(label, code)
-        side.addWidget(self.lang_combo)
+        self.asr_model_chip = QLabel("qwen-audio-3.0-asr-flash", rail)
+        self.asr_model_chip.setObjectName("RailAsrPill")
+        self.asr_model_chip.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        side.addWidget(self.asr_model_chip)
         side.addSpacing(20)
 
-        self.primary_btn = QPushButton("正在准备本地模型…", rail)
+        self.primary_btn = QPushButton("开始聆听", rail)
         self.primary_btn.setObjectName("PrimaryRail")
         self.primary_btn.setCursor(Qt.PointingHandCursor)
         self.primary_btn.setMinimumHeight(50)
@@ -235,13 +231,13 @@ class MainWindow(QMainWindow):
         side.addWidget(self.archive_link, 0, Qt.AlignLeft)
         side.addStretch(1)
 
-        self.settings_btn = QPushButton("设置 · API 与本地识别", rail)
+        self.settings_btn = QPushButton("设置 · API / 云端识别 / 提示词", rail)
         self.settings_btn.setObjectName("RailGhost")
         self.settings_btn.setCursor(Qt.PointingHandCursor)
         self.settings_btn.clicked.connect(lambda: self._open_settings())
         side.addWidget(self.settings_btn)
         side.addSpacing(10)
-        foot = QLabel("语音识别全程在本机完成 · 仅生成笔记时联网", rail)
+        foot = QLabel("云端识别 · 音频仅识别时上传 · 转写与笔记存本机", rail)
         foot.setObjectName("RailFoot")
         foot.setAlignment(Qt.AlignCenter)
         foot.setWordWrap(True)
@@ -343,7 +339,6 @@ class MainWindow(QMainWindow):
 
         self.source_combo.currentIndexChanged.connect(self._on_source_changed)
         self.refresh_btn.clicked.connect(lambda: self._refresh_sources(announce=True))
-        self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
 
         self.toast = Toast(self)
 
@@ -360,10 +355,32 @@ class MainWindow(QMainWindow):
             pass
 
     def _apply_initial_state(self):
-        self.lang_combo.blockSignals(True)
-        idx = self.lang_combo.findData(self.cfg.language)
-        self.lang_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self.lang_combo.blockSignals(False)
+        pass
+
+    # =====================================================================
+    # 云端 ASR 配置辅助
+    # =====================================================================
+    def _asr_key(self) -> str:
+        return (self.cfg.asr_api_key or "").strip() or os.environ.get("DASHSCOPE_API_KEY", "").strip()
+
+    def _asr_ready(self) -> bool:
+        return bool((self.cfg.asr_endpoint or "").strip() and (self.cfg.asr_model or "").strip() and self._asr_key())
+
+    def _update_asr_labels(self):
+        model = (self.cfg.asr_model or "").strip() or ASR_DEFAULT_MODEL
+        self.asr_model_chip.setText(model)
+        self.asr_model_chip.setToolTip(f"云端语音识别模型：{model}\n接口：{self.cfg.asr_endpoint}")
+        self.transcript_view.model_label.setText(f"云端识别 {model} · 音频仅在识别时上传")
+        if self.session is not None:
+            self._refresh_meta()
+        elif not (self._starting or self.listening or self._stopping):
+            self.transcript_view.set_session_meta("屏幕语音笔记", self._meta_text())
+
+    def _set_idle_state(self):
+        if self._asr_ready():
+            self._set_rail_state("云端识别已就绪，等待开始", "ok", dot_active=False, dot_color=theme.OK)
+        else:
+            self._set_rail_state("请先配置云端识别 API Key", "warn", dot_active=False, dot_color=theme.AMBER)
 
     # =====================================================================
     # 几何与窗口
@@ -392,17 +409,11 @@ class MainWindow(QMainWindow):
 
     def _sync_controls(self):
         busy_capture = self._starting or self.listening or self._stopping
-        idle = (not busy_capture) and (not self._loading_engine) and (not self._notes_generating)
+        idle = (not busy_capture) and (not self._notes_generating)
 
         btn = self.primary_btn
         listening_style = False
-        if self._loading_engine:
-            btn.setText("正在载入本地模型…")
-            btn.setEnabled(False)
-        elif not self.engine_ready:
-            btn.setText("本地模型不可用")
-            btn.setEnabled(False)
-        elif self._notes_generating:
+        if self._notes_generating:
             btn.setText("正在生成笔记…")
             btn.setEnabled(False)
         elif self._starting:
@@ -422,7 +433,6 @@ class MainWindow(QMainWindow):
         repolish(btn)
 
         self.source_combo.setEnabled(idle)
-        self.lang_combo.setEnabled(idle)
         self.refresh_btn.setEnabled(idle)
         self.settings_btn.setEnabled(idle)
 
@@ -453,7 +463,7 @@ class MainWindow(QMainWindow):
             busy_capture = self._starting or self.listening or self._stopping
             self.copy_notes_btn.setEnabled(ready and have_md)
             self.export_notes_btn.setEnabled(ready and have_md)
-            self.prompt_btn.setEnabled(ready and not busy_capture and not self._loading_engine)
+            self.prompt_btn.setEnabled(ready and not busy_capture)
             self.regen_btn.setEnabled(ready and has_sent and not busy_capture)
 
     def _select_tab(self, idx: int):
@@ -482,11 +492,10 @@ class MainWindow(QMainWindow):
         return effective_prompt_name(self.cfg.custom_prompt, self.cfg.chunk_prompt)
 
     def _meta_text(self) -> str:
+        model = (self.cfg.asr_model or "").strip() or ASR_DEFAULT_MODEL
         if not self.session:
-            lang = LANG_LABELS.get(self.cfg.language, self.cfg.language)
-            return f"等待开始  ·  {lang}  ·  本地断句识别"
-        lang = LANG_LABELS.get(self.session.language, self.session.language)
-        return f"{self.session.source}  ·  {lang}  ·  逐句时间戳"
+            return f"等待开始  ·  云端识别  ·  {model}"
+        return f"{self.session.source}  ·  {self.session.asr_model or model}  ·  逐句时间戳"
 
     def _refresh_meta(self):
         if self.session:
@@ -555,14 +564,6 @@ class MainWindow(QMainWindow):
             self.cfg.source_key = src.key
             self._save_cfg_quiet()
 
-    def _on_lang_changed(self, index: int):
-        code = str(self.lang_combo.currentData() or "zh")
-        if code == self.cfg.language:
-            return
-        self.cfg.language = code
-        self._save_cfg_quiet()
-        self._load_engine(language=code, threads=self.cfg.threads)
-
     def _save_cfg_quiet(self):
         try:
             self.cfg.save()
@@ -570,59 +571,8 @@ class MainWindow(QMainWindow):
             pass
 
     # =====================================================================
-    # 引擎加载与事件
+    # 云端识别事件
     # =====================================================================
-    def _load_engine(self, language: str | None = None, threads: int | None = None):
-        language = language or self.cfg.language
-        threads = int(threads or self.cfg.threads)
-        if self.models_dir is None:
-            self._loading_engine = False
-            self.engine_ready = False
-            self._set_rail_state("未找到本地语音模型", "error")
-            self.transcript_view.notice.show_message(
-                "未找到本地语音模型文件。请确认程序目录下包含 models/sense-voice 与 models/vad，或重新解压完整程序包。"
-            )
-            self._sync_controls()
-            self._update_actions()
-            return
-
-        old = self.engine
-        if old is not None:
-            try:
-                old.stop(timeout=6.0)
-            except Exception:
-                pass
-        self.engine_ready = False
-        self._loading_engine = True
-        self.engine_gen += 1
-        gen = self.engine_gen
-        self.listening = False
-        self._starting = False
-        self._stopping = False
-        self._speaking = False
-        self._partial_active = False
-        self.level_meter.set_active(False)
-        self.transcript_view.end_live()
-
-        bridge = self._bridge
-
-        def emit(name, payload=None):
-            bridge.event.emit((gen, name, payload))
-
-        eng = StreamingEngine(self.models_dir, language=language, num_threads=threads, emit=emit)
-        self.engine = eng
-
-        self._set_rail_state(f"正在载入 {LANG_LABELS.get(language, language)} 模型…", "idle", dot_active=True, dot_color=theme.ACCENT)
-        self._sync_controls()
-
-        def loader():
-            try:
-                eng.load()
-            except Exception as e:
-                bridge.event.emit((gen, "model_error", str(e)))
-
-        threading.Thread(target=loader, name="model-loader", daemon=True).start()
-
     def _on_asr_event(self, ev):
         try:
             gen, name, payload = ev
@@ -630,11 +580,7 @@ class MainWindow(QMainWindow):
             return
         if gen != self.engine_gen:
             return
-        if name == "model_loaded":
-            self._on_model_loaded(payload or {})
-        elif name == "model_error":
-            self._on_model_error(str(payload or "未知错误"))
-        elif name == "started":
+        if name == "started":
             self._on_started(payload or {})
         elif name == "clock":
             self._on_clock(payload)
@@ -643,8 +589,8 @@ class MainWindow(QMainWindow):
                 self.level_meter.push(payload)
         elif name == "speech":
             self._on_speech(bool(payload))
-        elif name == "partial":
-            self._on_partial(payload or {})
+        elif name == "recognizing":
+            self._on_recognizing(payload or {})
         elif name == "partial_clear":
             self._partial_active = False
             self.transcript_view.clear_partial()
@@ -655,32 +601,6 @@ class MainWindow(QMainWindow):
             self._on_engine_error(str(payload or "未知错误"))
         elif name == "stopped":
             self._on_stopped(payload or {})
-
-    def _on_model_loaded(self, info: dict):
-        self._loading_engine = False
-        self.engine_ready = True
-        secs = info.get("seconds", 0)
-        threads = info.get("threads", self.cfg.threads)
-        lang = info.get("language", self.cfg.language)
-        self.transcript_view.model_label.setText(f"SenseVoice Small int8 · {threads} 线程 · 语音识别在本机完成")
-        self._set_rail_state("模型已就绪，等待开始", "ok", dot_active=False, dot_color=theme.OK)
-        self._sync_controls()
-        if self._first_model_loaded:
-            self._toast(f"已切换为 {LANG_LABELS.get(lang, lang)}，模型就绪（{secs} 秒）")
-        self._first_model_loaded = True
-        self._update_notes_empty()
-        self._update_actions()
-
-    def _on_model_error(self, message: str):
-        self._loading_engine = False
-        self.engine_ready = False
-        self._set_rail_state("本地模型加载失败", "error", dot_active=False, dot_color=theme.ERROR)
-        self._select_tab(0)
-        self.transcript_view.notice.show_message("本地语音模型加载失败：" + message)
-        self._toast("本地语音模型加载失败，请查看页面提示")
-        self._sync_controls()
-        self._update_notes_empty()
-        self._update_actions()
 
     def _on_started(self, payload: dict):
         self._starting = False
@@ -708,28 +628,33 @@ class MainWindow(QMainWindow):
 
     def _on_speech(self, speaking: bool):
         self._speaking = speaking
-        if not self.listening:
+        if not (self.listening or self._stopping):
             return
-        if speaking:
-            self._set_rail_state("检测到语音，正在识别…", "live", dot_active=True, dot_color=theme.ACCENT)
+        if self._stopping:
+            self._set_rail_state("正在收尾：识别剩余句子…", "live", dot_active=True, dot_color=theme.ACCENT)
+        elif speaking:
+            self._set_rail_state("检测到语音，正在聆听…", "live", dot_active=True, dot_color=theme.ACCENT)
         else:
             self._set_rail_state("正在聆听，等待下一句…", "live", dot_active=True, dot_color=theme.ACCENT)
 
-    def _on_partial(self, data: dict):
-        text = str(data.get("text", "") or "")
-        if not text:
-            return
-        self._partial_active = True
+    def _on_recognizing(self, data: dict):
         try:
             start = float(data.get("start", 0.0))
         except Exception:
             start = 0.0
-        self.transcript_view.set_partial(text, start)
+        if not (self.listening or self._stopping):
+            return
+        self._partial_active = True
+        self.transcript_view.set_partial("", start)
+        if self._stopping:
+            self._set_rail_state("正在收尾：识别剩余句子…", "live", dot_active=True, dot_color=theme.ACCENT)
+        else:
+            self._set_rail_state("正在识别这一句（云端）…", "live", dot_active=True, dot_color=theme.ACCENT)
 
     def _on_sentence(self, s: Sentence):
         if self.session is None:
             src = self._current_source()
-            self.session = TranscriptSession.new(src.label if src else "音频", self.cfg.language)
+            self.session = TranscriptSession.new(src.label if src else "音频", (self.cfg.asr_model or ASR_DEFAULT_MODEL).strip())
             self.transcript_view.set_session_meta(self.session.title, self._meta_text())
         self.session.add_sentence(s)
         self._live_seconds = max(self._live_seconds, float(s.end))
@@ -750,10 +675,8 @@ class MainWindow(QMainWindow):
         self._update_notes_empty()
 
     def _on_engine_error(self, message: str):
-        self.transcript_view.notice.show_message("采集或识别出错：" + message)
-        self._toast("出错了：" + message, 3600)
-        if self.listening or self._starting or self._stopping:
-            self._set_rail_state("采集或识别出错，正在收尾…", "error", dot_active=False, dot_color=theme.ERROR)
+        self.transcript_view.notice.show_message("云端识别出错：" + message)
+        self._toast("识别出错：" + message, 3800)
 
     def _on_stopped(self, payload: dict):
         if not (self._starting or self.listening or self._stopping):
@@ -793,7 +716,7 @@ class MainWindow(QMainWindow):
         if has_sent:
             self._set_rail_state(f"已停止 · 共 {len(self.session.sentences)} 句，可生成笔记", "ok", dot_active=False, dot_color=theme.OK)
         else:
-            self._set_rail_state("已停止，等待开始", "idle", dot_active=False, dot_color=theme.OK)
+            self._set_idle_state()
         self._sync_controls()
         self._update_tabs()
         self._update_actions()
@@ -806,11 +729,17 @@ class MainWindow(QMainWindow):
         if self.listening:
             self._stop_listening()
             return
-        if self._starting or self._stopping or self._notes_generating or self._loading_engine:
+        if self._starting or self._stopping or self._notes_generating:
             return
-        if not self.engine_ready or self.engine is None:
-            self._toast("本地识别模型尚未就绪")
-            return
+        if not self._asr_ready():
+            self._toast("请先配置云端语音识别 API Key")
+            saved = self._open_settings(
+                hint="请先在「云端识别」页填写 ASR API Key 并保存",
+                initial_tab=SettingsDialog.TAB_ASR,
+            )
+            if not saved or not self._asr_ready():
+                self._set_idle_state()
+                return
 
         source = self._current_source()
         if source is None:
@@ -834,7 +763,8 @@ class MainWindow(QMainWindow):
         self._start_new_session(source)
 
     def _start_new_session(self, source: AudioSource):
-        self.session = TranscriptSession.new(source.label, self.cfg.language)
+        model = (self.cfg.asr_model or "").strip() or ASR_DEFAULT_MODEL
+        self.session = TranscriptSession.new(source.label, model)
         self._live_seconds = 0.0
         self._speaking = False
         self._partial_active = False
@@ -853,16 +783,31 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self._sync_controls()
         self._set_rail_state("正在启动音频采集…", "idle", dot_active=True, dot_color=theme.ACCENT)
+
+        self.engine_gen += 1
+        gen = self.engine_gen
+        bridge = self._bridge
+
+        def emit(name, payload=None):
+            bridge.event.emit((gen, name, payload))
+
+        eng = CloudStreamingEngine(
+            endpoint=(self.cfg.asr_endpoint or "").strip(),
+            api_key=self._asr_key(),
+            model=model,
+            emit=emit,
+        )
+        self.engine = eng
         try:
-            self.engine.start(source)
+            eng.start(source)
         except Exception as e:
             self._starting = False
             self.transcript_view.end_live()
             self.session = None
             self._refresh_meta()
-            self.transcript_view.notice.show_message(f"启动采集失败：{e}")
-            self._toast(f"启动采集失败：{e}", 3600)
-            self._set_rail_state("启动失败，等待重试", "error", dot_active=False, dot_color=theme.ERROR)
+            self.transcript_view.notice.show_message(f"启动云端识别失败：{e}")
+            self._toast(f"启动云端识别失败：{e}", 3800)
+            self._set_rail_state("启动失败，请检查云端识别设置", "error", dot_active=False, dot_color=theme.ERROR)
             self._sync_controls()
             self._update_tabs()
             self._update_actions()
@@ -876,16 +821,16 @@ class MainWindow(QMainWindow):
         self._stopping = True
         self._sync_controls()
         self.transcript_view.set_listening(False)
-        self._set_rail_state("正在收尾最后一句…", "idle", dot_active=False)
+        self._set_rail_state("正在收尾：等待云端识别完成…", "live", dot_active=True, dot_color=theme.ACCENT)
 
         bridge = self._bridge
 
         def stopper():
             try:
                 if eng is not None:
-                    eng.stop(timeout=12.0)
+                    eng.stop(timeout=60.0)
                     if eng.active:
-                        bridge.event.emit((gen, "error", "识别线程响应超时，已停止等待。"))
+                        bridge.event.emit((gen, "error", "等待云端识别超时，已停止等待；识别结果可能不完整。"))
                         bridge.event.emit((gen, "stopped", {"seconds": self._live_seconds, "sentences": 0}))
             except Exception as e:
                 bridge.event.emit((gen, "error", f"停止采集时出错：{e}"))
@@ -898,10 +843,10 @@ class MainWindow(QMainWindow):
     # =====================================================================
     def _open_prompt_settings(self):
         """打开设置中的「自定义提示词」页（来自笔记页的入口）。"""
-        self._open_settings(initial_tab=1)
+        self._open_settings(initial_tab=SettingsDialog.TAB_PROMPT)
 
     def _open_settings(self, hint: str = "", initial_tab: int = 0) -> bool:
-        if self.listening or self._starting or self._stopping or self._notes_generating or self._loading_engine:
+        if self.listening or self._starting or self._stopping or self._notes_generating:
             self._toast("请先等待当前任务结束，再打开设置")
             return False
         old = copy.deepcopy(self.cfg)
@@ -921,19 +866,17 @@ class MainWindow(QMainWindow):
             self._toast(f"保存设置失败：{e}", 3600)
         if self._has_api():
             self._notes_error = ""
-        # 同步侧栏语言
-        self.lang_combo.blockSignals(True)
-        li = self.lang_combo.findData(self.cfg.language)
-        self.lang_combo.setCurrentIndex(li if li >= 0 else 0)
-        self.lang_combo.blockSignals(False)
-        if old.language != self.cfg.language or old.threads != self.cfg.threads:
-            self._load_engine(language=self.cfg.language, threads=self.cfg.threads)
+        self._update_asr_labels()
         self._update_notes_empty()
         self._update_actions()
         self._sync_controls()
+        self._set_idle_state()
         prompt_changed = (old.custom_prompt != self.cfg.custom_prompt) or (old.chunk_prompt != self.cfg.chunk_prompt)
+        asr_changed = (old.asr_endpoint != self.cfg.asr_endpoint) or (old.asr_model != self.cfg.asr_model) or (old.asr_api_key != self.cfg.asr_api_key)
         if prompt_changed and self.notes_view.has_notes():
             self._toast("提示词已保存；点「重新生成」后按新提示词整理", 3400)
+        elif asr_changed and not self._asr_ready():
+            self._toast("设置已保存；云端识别尚未配置完整，开始前请补全", 3400)
         else:
             self._toast("设置已保存")
         return True
@@ -1210,7 +1153,7 @@ class MainWindow(QMainWindow):
         eng = self.engine
         if eng is not None and (eng.active or self.listening or self._starting or self._stopping):
             try:
-                eng.stop(timeout=10.0)
+                eng.stop(timeout=25.0)
             except Exception:
                 pass
         if self.session and self.session.sentences:

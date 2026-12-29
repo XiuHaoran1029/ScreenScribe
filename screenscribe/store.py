@@ -8,10 +8,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
-from .asr import LANG_LABELS, Sentence, format_timestamp
+from .asr import Sentence, format_timestamp
+from .config import ASR_DEFAULT_MODEL
 from .paths import session_dir
 
-MODEL_LABEL = "SenseVoice Small · int8（本地）"
+MODEL_LABEL = ASR_DEFAULT_MODEL
+LEGACY_LOCAL_LABEL = "SenseVoice Small（历史本地模型会话）"
 
 
 def _now_iso() -> str:
@@ -32,7 +34,7 @@ class TranscriptSession:
     title: str
     created_at: str
     source: str
-    language: str = "zh"
+    asr_model: str = ASR_DEFAULT_MODEL
     sentences: list[Sentence] = field(default_factory=list)
     duration: float = 0.0
     notes: str = ""
@@ -40,7 +42,7 @@ class TranscriptSession:
     updated_at: str = ""
 
     @classmethod
-    def new(cls, source: str, language: str = "zh") -> "TranscriptSession":
+    def new(cls, source: str, asr_model: str = ASR_DEFAULT_MODEL) -> "TranscriptSession":
         now = datetime.now().astimezone()
         sid = now.strftime("%Y%m%d_%H%M%S")
         return cls(
@@ -48,7 +50,7 @@ class TranscriptSession:
             title=f"屏幕语音笔记 · {now.strftime('%Y年%m月%d日 %H:%M')}",
             created_at=now.isoformat(timespec="seconds"),
             source=source,
-            language=language,
+            asr_model=asr_model or ASR_DEFAULT_MODEL,
             updated_at=now.isoformat(timespec="seconds"),
         )
 
@@ -68,9 +70,10 @@ class TranscriptSession:
             "created_at": self.created_at,
             "updated_at": self.updated_at or _now_iso(),
             "source": self.source,
-            "language": self.language,
+            "asr_model": self.asr_model,
             "duration": round(float(self.duration), 3),
-            "model": MODEL_LABEL,
+            "model": self.asr_model,
+            "engine": "cloud",
             "sentences": [s.to_dict() for s in self.sentences],
             "notes": self.notes,
             "notes_meta": self.notes_meta or {},
@@ -78,12 +81,15 @@ class TranscriptSession:
 
     @classmethod
     def from_dict(cls, d: dict) -> "TranscriptSession":
+        raw_model = str(d.get("asr_model") or d.get("model") or ASR_DEFAULT_MODEL)
+        # v1.x 的本地模型历史会话保留真实来源标注，不冒充云端识别结果
+        asr_model = LEGACY_LOCAL_LABEL if "sensevoice" in raw_model.lower() else raw_model
         return cls(
             id=str(d.get("id", "")),
             title=str(d.get("title", "屏幕语音笔记")),
             created_at=str(d.get("created_at", "")),
             source=str(d.get("source", "")),
-            language=str(d.get("language", "zh")),
+            asr_model=asr_model,
             sentences=[Sentence.from_dict(x) for x in d.get("sentences", []) if isinstance(x, dict)],
             duration=float(d.get("duration", 0.0)),
             notes=str(d.get("notes", "")),
@@ -106,8 +112,7 @@ def transcript_markdown(session: TranscriptSession) -> str:
         f"- 来源：{session.source or '未记录'}",
         f"- 时间：{format_chinese_datetime(session.created_at)}",
         f"- 时长：{format_timestamp(session.duration)}",
-        f"- 语言：{LANG_LABELS.get(session.language, session.language)}",
-        f"- 本地识别模型：{MODEL_LABEL}",
+        f"- 识别模型：{session.asr_model}",
         "",
         "## 按句转写",
         "",

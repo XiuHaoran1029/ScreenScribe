@@ -1,9 +1,8 @@
-"""诊断自检：不显示窗口、不抢焦点，验证打包后的模型、回环采集、存档与 API 连通性。"""
+"""诊断自检：不显示窗口、不抢焦点，验证配置加密、提示词模板、云端 ASR、回环采集、存档与笔记 API 连通性。"""
 from __future__ import annotations
 
 import json
 import os
-import statistics
 import tempfile
 import time
 import wave
@@ -13,14 +12,20 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
-from .asr import SAMPLE_RATE, VAD_WINDOW, Sentence, StreamingEngine, resample_to_16k, split_sentences
+from .asr import (
+    ASR_SAMPLE_RATE, CloudAsrConfig, Sentence, recognize_wav_bytes, resample_to_16k,
+    test_asr_connection, wav_bytes_from_float,
+)
 from .audio import CaptureThread, list_sources
-from .config import AppConfig, decrypt_secret, encrypt_secret
-from .paths import config_path, find_models_dir, is_frozen
+from .config import (
+    ASR_DEFAULT_MODEL, AppConfig, encrypt_secret, decrypt_secret,
+)
+from .paths import config_path, is_frozen
 from .store import TranscriptSession, load_session, notes_export_markdown, save_session, transcript_markdown
 from .summarizer import (
     LLMConfig, PRESET_CUSTOM, PRESET_DEFAULT, PROMPT_MAX_CHARS, PROMPT_PRESETS, SYSTEM_CHUNK,
-    SYSTEM_SINGLE, detect_preset_name, normalize_prompt_fields, prompt_editor_values, test_connection,
+    SYSTEM_SINGLE, detect_preset_name, normalize_prompt_fields, prompt_editor_values,
+    test_connection,
 )
 
 
@@ -61,38 +66,38 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
             checks[name] = {"ok": False, "error": str(e), "seconds": round(time.perf_counter() - t0, 3)}
             return False
 
-    models_dir = find_models_dir()
     cfg = AppConfig.load()
+    asr_key = (cfg.asr_api_key or "").strip() or os.environ.get("DASHSCOPE_API_KEY", "").strip()
 
-    # 1. 模型文件
-    def check_models():
-        if models_dir is None:
-            raise FileNotFoundError("未找到 models/sense-voice 与 models/vad")
-        files = {
-            "sense-voice/model.int8.onnx": (models_dir / "sense-voice" / "model.int8.onnx").stat().st_size,
-            "sense-voice/tokens.txt": (models_dir / "sense-voice" / "tokens.txt").stat().st_size,
-            "vad/silero_vad.onnx": (models_dir / "vad" / "silero_vad.onnx").stat().st_size,
-        }
-        return {"dir": str(models_dir), "bytes": files, "total_mb": round(sum(files.values()) / 1048576, 1)}
-
-    record("models", check_models)
-
-    # 2. 配置与 DPAPI
+    # 1. 配置与 DPAPI（两个密钥各自加密）
     def check_secret():
         token = encrypt_secret("selftest-密钥-roundtrip")
         if decrypt_secret(token) != "selftest-密钥-roundtrip":
             raise RuntimeError("DPAPI 加解密结果不一致")
-        out = {"dpapi_roundtrip": True, "config_path": str(config_path()), "has_api_config": bool(cfg.api_key and cfg.base_url and cfg.model)}
-        if cfg.remember_key and cfg.api_key and config_path().is_file():
-            raw = config_path().read_text(encoding="utf-8")
-            out["key_encrypted_on_disk"] = ("api_key_enc" in raw) and (cfg.api_key not in raw)
-            if not out["key_encrypted_on_disk"]:
-                raise RuntimeError("配置文件中未发现加密 Key 或出现明文 Key")
+        raw = config_path().read_text(encoding="utf-8") if config_path().is_file() else ""
+        out = {
+            "dpapi_roundtrip": True,
+            "config_path": str(config_path()),
+            "has_llm_config": bool(cfg.api_key and cfg.base_url and cfg.model),
+            "has_asr_config": bool(asr_key and cfg.asr_endpoint and cfg.asr_model),
+            "asr_key_source": "config" if (cfg.asr_api_key or "").strip() else ("env" if asr_key else "none"),
+            "asr_model": cfg.asr_model,
+        }
+        if raw and cfg.remember_key and cfg.api_key:
+            ok = ("api_key_enc" in raw) and (cfg.api_key not in raw)
+            out["llm_key_encrypted_on_disk"] = ok
+            if not ok:
+                raise RuntimeError("LLM 配置文件中未发现加密 Key 或出现明文 Key")
+        if raw and cfg.asr_remember_key and cfg.asr_api_key:
+            ok = ("asr_api_key_enc" in raw) and (cfg.asr_api_key not in raw)
+            out["asr_key_encrypted_on_disk"] = ok
+            if not ok:
+                raise RuntimeError("ASR 配置文件中未发现加密 Key 或出现明文 Key")
         return out
 
     record("config_secret", check_secret)
 
-    # 2.5 提示词模板与归一化（v1.1.0）
+    # 2. 提示词模板与归一化
     def check_prompts():
         name, main_text, chunk_text = prompt_editor_values("", "")
         if name != PRESET_DEFAULT or main_text != SYSTEM_SINGLE.strip() or chunk_text != SYSTEM_CHUNK.strip():
@@ -115,84 +120,7 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
 
     record("prompt_templates", check_prompts)
 
-    # 3. 本地引擎：加载 + 可选音频识别
-    engine = None
-    loaded_detail = {}
-
-    def check_engine_load():
-        nonlocal engine
-        if models_dir is None:
-            raise FileNotFoundError("缺少模型文件，无法加载引擎")
-        holder = {}
-        eng = StreamingEngine(models_dir, language=cfg.language, num_threads=cfg.threads,
-                              emit=lambda name, payload=None: holder.setdefault(name, payload))
-        eng.load()
-        engine = eng
-        loaded_detail.update(holder.get("model_loaded") or {})
-        return {"language": cfg.language, "threads": cfg.threads, "load_seconds": loaded_detail.get("seconds")}
-
-    record("engine_load", check_engine_load)
-
-    def check_audio_recognition():
-        if engine is None:
-            raise RuntimeError("引擎未加载")
-        if not audio_path:
-            return {"skipped": True, "message": "未提供 --self-test-audio，跳过离线识别校验"}
-        p = Path(audio_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"自检音频不存在：{p}")
-        x, sr = _read_pcm16_wav(p)
-        x16 = resample_to_16k(x, sr)
-        dur = len(x16) / SAMPLE_RATE
-        vad = engine._make_vad()
-        buf = np.zeros(0, dtype=np.float32)
-        step = int(SAMPLE_RATE * 0.04)
-        latencies: list[float] = []
-        sentences = []
-
-        def drain():
-            while not vad.empty():
-                seg = vad.front
-                st = int(seg.start)
-                sm = np.array(seg.samples, dtype=np.float32, copy=True)
-                vad.pop()
-                if len(sm) == 0:
-                    continue
-                tt = time.perf_counter()
-                text = engine._recognize(sm)
-                latencies.append(time.perf_counter() - tt)
-                if text:
-                    for s in split_sentences(text, st / SAMPLE_RATE, (st + len(sm)) / SAMPLE_RATE):
-                        sentences.append({"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text})
-
-        t0 = time.perf_counter()
-        for i in range(0, len(x16), step):
-            part = x16[i:i + step]
-            pend = np.concatenate((buf, part)) if len(buf) else part
-            pos = 0
-            while len(pend) - pos >= VAD_WINDOW:
-                vad.accept_waveform(pend[pos:pos + VAD_WINDOW])
-                pos += VAD_WINDOW
-                drain()
-            buf = np.ascontiguousarray(pend[pos:], dtype=np.float32) if pos < len(pend) else np.zeros(0, dtype=np.float32)
-        if len(buf) > 0:
-            vad.accept_waveform(np.concatenate((buf, np.zeros(VAD_WINDOW - len(buf), dtype=np.float32))))
-            drain()
-        vad.flush()
-        drain()
-        wall = time.perf_counter() - t0
-        if not sentences:
-            raise RuntimeError("自检音频未能识别出任何句子")
-        return {
-            "audio_seconds": round(dur, 2), "sentences": len(sentences), "rtf": round(wall / max(dur, 0.01), 3),
-            "latency_ms_mean": round(statistics.mean(latencies) * 1000, 1) if latencies else None,
-            "latency_ms_max": round(max(latencies) * 1000, 1) if latencies else None,
-            "sample": sentences[:6],
-        }
-
-    record("audio_recognition", check_audio_recognition)
-
-    # 4. 回环采集（静默开启约 1 秒，只统计块数，不保存音频）
+    # 3. 回环采集（静默开启约 1 秒，只统计块数，不保存音频）
     def check_loopback():
         sources = list_sources()
         if not sources:
@@ -213,7 +141,6 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
 
         cap = CaptureThread(src, on_chunk, errors.append)
         cap.start()
-        # 等底层流打开（最多 4 秒），再观察约 0.8 秒；静音时收不到数据块是 WASAPI 回环的正常行为
         opened = False
         end = time.monotonic() + 4.0
         while time.monotonic() < end:
@@ -232,9 +159,43 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
         if cap.is_alive():
             raise RuntimeError("回环采集线程未能在停止后退出")
         note = "" if stats["chunks"] > 0 else "当前输出端点没有音频播放，未收到数据块（静音时属正常）"
-        return {"source": src.label, "stream_opened": True, "thread_stopped_cleanly": True, "chunks": stats["chunks"], "captured_seconds": round(stats["samples"] / max(1, src.samplerate), 2), "rms_peak": round(stats["rms_peak"], 4), "sources_total": len(sources), "note": note}
+        return {
+            "source": src.label, "stream_opened": True, "thread_stopped_cleanly": True,
+            "chunks": stats["chunks"], "captured_seconds": round(stats["samples"] / max(1, src.samplerate), 2),
+            "rms_peak": round(stats["rms_peak"], 4), "sources_total": len(sources), "note": note,
+        }
 
     record("loopback_capture", check_loopback)
+
+    # 4. 云端语音识别（真实接口；未配置 Key 时跳过）
+    def check_cloud_asr():
+        if not (asr_key and cfg.asr_endpoint and cfg.asr_model):
+            return {"skipped": True, "message": "未配置云端 ASR（接口 / 模型 / API Key 或 DASHSCOPE_API_KEY），跳过云端识别校验"}
+        acfg = CloudAsrConfig(endpoint=cfg.asr_endpoint, api_key=asr_key, model=cfg.asr_model, timeout=20.0, max_retries=1)
+        if audio_path:
+            p = Path(audio_path)
+            if not p.is_file():
+                raise FileNotFoundError(f"自检音频不存在：{p}")
+            x, sr = _read_pcm16_wav(p)
+            x16 = resample_to_16k(x, sr)
+            dur = len(x16) / float(ASR_SAMPLE_RATE)
+            wav = wav_bytes_from_float(x16, ASR_SAMPLE_RATE)
+            sentences, elapsed = recognize_wav_bytes(acfg, wav, offset_s=0.0, duration_s=dur)
+            if not sentences:
+                raise RuntimeError("自检音频未能识别出任何句子")
+            return {
+                "audio_seconds": round(dur, 2), "sentences": len(sentences),
+                "request_seconds": round(elapsed, 3), "rtf": round(elapsed / max(dur, 0.01), 3),
+                "text_chars": sum(len(s.text) for s in sentences),
+                "sample": [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text} for s in sentences[:6]],
+            }
+        res = test_asr_connection(acfg)
+        return {
+            "probe": True, "sentences": res.get("sentences"), "request_seconds": res.get("elapsed"),
+            "text": res.get("text"), "model": res.get("model"),
+        }
+
+    record("cloud_asr", check_cloud_asr)
 
     # 5. 存档读回
     def check_store():
@@ -242,10 +203,10 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="screenscribe_selftest_") as td:
             os.environ["SCREENSCRIBE_DATA_DIR"] = td
             try:
-                s = TranscriptSession.new("自检音频源", "zh")
+                s = TranscriptSession.new("自检音频源", ASR_DEFAULT_MODEL)
                 s.add_sentence(Sentence(0.5, 2.5, "这是自检生成的一句转写。"))
                 s.notes = "# 自检笔记\n\n- 存档读回正常。"
-                s.notes_meta = {"provider": "self-test", "model": "n/a", "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+                s.notes_meta = {"provider": "self-test", "model": "n/a", "prompt": "通用笔记（默认）", "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
                 save_session(s)
                 back = load_session(s.id)
                 if back is None or len(back.sentences) != 1 or "自检笔记" not in back.notes:
@@ -254,8 +215,9 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
                 files = sorted(p.name for p in folder.iterdir())
                 if len(files) != 3:
                     raise RuntimeError(f"存档文件数量异常：{files}")
-                if "00:00:00 → 00:00:02" not in transcript_markdown(back):
-                    raise RuntimeError("转写 Markdown 缺少时间戳")
+                md = transcript_markdown(back)
+                if "00:00:00 → 00:00:02" not in md or ASR_DEFAULT_MODEL not in md:
+                    raise RuntimeError("转写 Markdown 缺少时间戳或识别模型信息")
                 if "AI 笔记可能有误" not in notes_export_markdown(back):
                     raise RuntimeError("笔记导出缺少页脚")
                 return {"roundtrip": True, "files": files}
@@ -267,10 +229,10 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
 
     record("store_roundtrip", check_store)
 
-    # 6. API 连通性（仅在已有配置时）
+    # 6. 笔记生成 API 连通性（仅在已有配置时）
     def check_api():
         if not (cfg.api_key and cfg.base_url and cfg.model):
-            return {"skipped": True, "message": "未配置 API，跳过连通性检查"}
+            return {"skipped": True, "message": "未配置笔记生成 API，跳过连通性检查"}
         reply = test_connection(LLMConfig(cfg.provider, cfg.base_url, cfg.model, cfg.api_key), timeout=25)
         return {"provider": cfg.provider, "model": cfg.model, "reply": reply}
 

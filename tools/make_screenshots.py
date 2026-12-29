@@ -41,7 +41,7 @@ win = MainWindow(cfg)
 win.setAttribute(Qt.WA_DontShowOnScreen, True)
 win.resize(1320, 860)
 win.show()
-pump(2.2)
+pump(1.2)
 assert win.session is not None and win.notes_view.has_notes()
 
 # 2) 带时间戳的正式转写
@@ -63,10 +63,9 @@ grab(win, "04_notes_empty.png")
 win.notes_view.show_generating("正在生成笔记…", 2, 4, prompt_name="通用笔记（默认）")
 grab(win, "05_generating.png")
 
-# 6) 实时聆听态（视觉演示：两句已结算 + 当前句临时结果）
+# 6) 实时聆听态（视觉演示：两句已结算 + 云端正在识别第三句）
 win._select_tab(0)
 tv = win.transcript_view
-# 仅用于截图演示：把副本里的会话截成前两句，并模拟正在识别第三句
 win.session.sentences = win.session.sentences[:2]
 win.session.duration = 8.0
 win._update_tabs()
@@ -75,15 +74,16 @@ tv.set_session_meta(win.session.title, win._meta_text())
 for s in win.session.sentences[:2]:
     tv.add_sentence(s)
 tv.begin_live()
-tv.set_partial("今天我们来聊一聊人工智能在语音识别领域的应用。", 4.21)
+tv.set_partial("", 4.21)   # 云端没有字级流式预览：显示“正在识别这一句…”
 win.elapsed_label.setText("00:00:08")
 win.rail_count_label.setText("2 句")
-win._set_rail_state("检测到语音，正在识别…", "live", dot_active=True, dot_color=ACCENT)
+win._set_rail_state("正在识别这一句（云端）…", "live", dot_active=True, dot_color=ACCENT)
 win.primary_btn.setText("停止聆听")
 win.primary_btn.setProperty("listening", "true")
 repolish(win.primary_btn)
 win.source_combo.setEnabled(False)
-win.lang_combo.setEnabled(False)
+win.refresh_btn.setEnabled(False)
+win.settings_btn.setEnabled(False)
 win.level_meter.set_active(True)
 for v in (0.05, 0.12, 0.24, 0.16, 0.34, 0.58, 0.42, 0.3, 0.48, 0.72, 0.5, 0.28, 0.4, 0.63, 0.36, 0.22, 0.45, 0.6, 0.3, 0.2, 0.42, 0.55, 0.35, 0.62, 0.8, 0.4, 0.3, 0.46):
     win.level_meter.push(v)
@@ -91,13 +91,16 @@ for v in (0.05, 0.12, 0.24, 0.16, 0.34, 0.58, 0.42, 0.3, 0.48, 0.72, 0.5, 0.28, 
 grab(win, "03_live.png")
 win.level_meter.set_active(False)
 
-# 7) 设置弹窗：API 页与提示词页（干净默认值：DeepSeek 预设、空 Key）
+# 7) 设置弹窗三个标签页（干净默认值：DeepSeek 预设、空 Key；未设置环境变量时提示更干净）
+os.environ.pop("DASHSCOPE_API_KEY", None)
 dlg = SettingsDialog(AppConfig(), win)
 dlg.setAttribute(Qt.WA_DontShowOnScreen, True)
 dlg.show()
-grab(dlg, "07_settings.png")
+grab(dlg, "07_api.png")
+dlg.tab_asr_btn.click()
+grab(dlg, "08_asr.png")
 dlg.tab_prompt_btn.click()
-grab(dlg, "08_prompts.png")
+grab(dlg, "09_prompts.png")
 dlg.close()
 pump(0.2)
 win.close()

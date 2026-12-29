@@ -1,4 +1,4 @@
-"""应用配置与 API Key 的 Windows DPAPI 加密存储。"""
+"""应用配置与 API Key（笔记生成 + 云端语音识别）的 Windows DPAPI 加密存储。"""
 from __future__ import annotations
 
 import base64
@@ -10,6 +10,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .paths import config_path
+
+# 云端语音识别默认服务（阿里云百炼多模态生成接口，支持 data:audio/wav;base64）
+ASR_DEFAULT_ENDPOINT = (
+    "https://ws-koqk0lkvu0jjy1oq.cn-beijing.maas.aliyuncs.com/api/v1/services/"
+    "aigc/multimodal-generation/generation"
+)
+ASR_DEFAULT_MODEL = "qwen-audio-3.0-asr-flash"
 
 # 预设均为 OpenAI 兼容的 /chat/completions 接口，可在界面中改地址与模型名。
 PROVIDERS: dict[str, dict[str, str]] = {
@@ -35,10 +42,7 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
     blob_in = _DataBlob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
     blob_out = _DataBlob()
     fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
-    if protect:
-        ok = fn(ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out))
-    else:
-        ok = fn(ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out))
+    ok = fn(ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out))
     if not ok:
         raise OSError("DPAPI 调用失败")
     try:
@@ -59,13 +63,18 @@ def decrypt_secret(token: str) -> str:
 
 @dataclass
 class AppConfig:
+    # ---- 笔记生成（OpenAI 兼容 LLM）----
     provider: str = "DeepSeek"
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-chat"
     api_key: str = ""
     remember_key: bool = True
-    language: str = "zh"          # zh / auto / en / yue / ja / ko
-    threads: int = 4              # SenseVoice 推理线程数
+    # ---- 云端语音识别（ASR）----
+    asr_endpoint: str = ASR_DEFAULT_ENDPOINT
+    asr_model: str = ASR_DEFAULT_MODEL
+    asr_api_key: str = ""
+    asr_remember_key: bool = True
+    # ---- 其他 ----
     source_key: str = ""          # 上次使用的音频源
     last_session_id: str = ""
     window_geometry: str = ""     # 主窗口位置与大小（Base64）
@@ -82,28 +91,37 @@ class AppConfig:
             raw = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             return cfg
-        allowed = set(cls.__dataclass_fields__.keys())
+        allowed = set(cls.__dataclass_fields__.keys()) - {"api_key", "asr_api_key"}
         for k, v in raw.items():
-            if k in allowed and k != "api_key":
+            if k in allowed:
                 try:
                     setattr(cfg, k, v)
                 except Exception:
                     pass
-        enc = raw.get("api_key_enc", "")
-        if enc and cfg.remember_key:
-            try:
-                cfg.api_key = decrypt_secret(enc)
-            except Exception:
-                cfg.api_key = ""
+        # 两个密钥各自独立解密：旧版配置只有 api_key_enc，仍可读取
+        for enc_field, remember_attr, key_attr in (
+            ("api_key_enc", "remember_key", "api_key"),
+            ("asr_api_key_enc", "asr_remember_key", "asr_api_key"),
+        ):
+            enc = str(raw.get(enc_field, "") or "")
+            if enc and bool(getattr(cfg, remember_attr)):
+                try:
+                    setattr(cfg, key_attr, decrypt_secret(enc))
+                except Exception:
+                    setattr(cfg, key_attr, "")
+            else:
+                setattr(cfg, key_attr, "")
         # 数据边界保护
         if cfg.provider not in PROVIDERS:
             cfg.provider = "自定义"
-        if cfg.language not in ("zh", "auto", "en", "yue", "ja", "ko"):
-            cfg.language = "zh"
-        try:
-            cfg.threads = max(1, min(8, int(cfg.threads)))
-        except Exception:
-            cfg.threads = 4
+        cfg.remember_key = bool(cfg.remember_key)
+        cfg.asr_remember_key = bool(cfg.asr_remember_key)
+        if not isinstance(cfg.asr_endpoint, str) or not cfg.asr_endpoint.strip():
+            cfg.asr_endpoint = ASR_DEFAULT_ENDPOINT
+        if not isinstance(cfg.asr_model, str) or not cfg.asr_model.strip():
+            cfg.asr_model = ASR_DEFAULT_MODEL
+        cfg.asr_endpoint = cfg.asr_endpoint.strip()
+        cfg.asr_model = cfg.asr_model.strip()
         if not isinstance(cfg.custom_prompt, str):
             cfg.custom_prompt = ""
         if not isinstance(cfg.chunk_prompt, str):
@@ -117,14 +135,20 @@ class AppConfig:
         p.parent.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
         data.pop("api_key", None)
-        if self.remember_key and self.api_key:
-            try:
-                data["api_key_enc"] = encrypt_secret(self.api_key)
-            except Exception:
-                # 加密失败时绝不降级为明文写入
-                data["api_key_enc"] = ""
-        else:
-            data["api_key_enc"] = ""
+        data.pop("asr_api_key", None)
+        for enc_field, remember_attr, key_attr in (
+            ("api_key_enc", "remember_key", "api_key"),
+            ("asr_api_key_enc", "asr_remember_key", "asr_api_key"),
+        ):
+            secret = getattr(self, key_attr) or ""
+            if bool(getattr(self, remember_attr)) and secret:
+                try:
+                    data[enc_field] = encrypt_secret(secret)
+                except Exception:
+                    # 加密失败时绝不降级为明文写入
+                    data[enc_field] = ""
+            else:
+                data[enc_field] = ""
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, p)

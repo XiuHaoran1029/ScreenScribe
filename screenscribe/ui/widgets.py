@@ -247,12 +247,12 @@ class EmptyTranscript(QWidget):
         chips = QHBoxLayout()
         chips.setSpacing(9)
         chips.addStretch(1)
-        for t in ("系统声音直采", "本地断句识别", "句子级时间戳"):
+        for t in ("系统声音直采", "云端逐句识别", "句子级时间戳"):
             chips.addWidget(Chip(t))
         chips.addStretch(1)
         lay.addLayout(chips)
         lay.addSpacing(18)
-        foot = QLabel("语音识别全程在本机完成，只有生成笔记时才会联网。")
+        foot = QLabel("识别时音频会发送到云端 ASR 接口；转写与笔记保存在本机，不保存原始录音。")
         foot.setObjectName("EmptyFoot")
         foot.setAlignment(Qt.AlignCenter)
         lay.addWidget(foot)

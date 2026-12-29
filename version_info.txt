@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 1, 0, 0),
-    prodvers=(1, 1, 0, 0),
+    filevers=(2, 0, 0, 0),
+    prodvers=(2, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,13 +16,13 @@ VSVersionInfo(
         '080404b0',
         [
           StringStruct('CompanyName', 'ScreenScribe'),
-          StringStruct('FileDescription', 'ScreenScribe - Local screen speech to timestamped Markdown notes'),
-          StringStruct('FileVersion', '1.1.0'),
+          StringStruct('FileDescription', 'ScreenScribe - Cloud screen speech to timestamped Markdown notes'),
+          StringStruct('FileVersion', '2.0.0'),
           StringStruct('InternalName', 'ScreenScribe'),
           StringStruct('LegalCopyright', 'Copyright (c) 2026 ScreenScribe'),
           StringStruct('OriginalFilename', 'ScreenScribe.exe'),
           StringStruct('ProductName', 'ScreenScribe'),
-          StringStruct('ProductVersion', '1.1.0')
+          StringStruct('ProductVersion', '2.0.0')
         ]
       )
     ]),

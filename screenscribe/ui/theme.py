@@ -95,6 +95,10 @@ QLabel#RailTagline { color: #9EADA4; font-size: 12px; }
 QLabel#RailSection { color: #8C9D93; font-size: 11px; }
 QLabel#RailCaption { color: #8C9D93; font-size: 11px; }
 QLabel#RailFoot { color: #7F9087; font-size: 11px; }
+QLabel#RailAsrPill {
+    background: #2A3832; border: 1px solid #3C4D45; border-radius: 9px;
+    padding: 9px 12px; color: #F3EDDF; font-family: "Consolas"; font-size: 12px;
+}
 QFrame#RailDivider { background: #33443C; max-height: 1px; min-height: 1px; border: none; }
 
 QWidget#Rail QComboBox {

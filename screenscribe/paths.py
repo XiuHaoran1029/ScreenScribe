@@ -25,19 +25,6 @@ def resource_dir() -> Path:
     return app_dir()
 
 
-def find_models_dir() -> Path | None:
-    """按优先级查找内置模型目录。"""
-    candidates = [
-        resource_dir() / "models",
-        app_dir() / "models",
-        app_dir() / "_internal" / "models",
-    ]
-    for c in candidates:
-        if (c / "sense-voice" / "model.int8.onnx").is_file() and (c / "vad" / "silero_vad.onnx").is_file():
-            return c
-    return None
-
-
 def _windows_documents() -> Path | None:
     if sys.platform != "win32":
         return None

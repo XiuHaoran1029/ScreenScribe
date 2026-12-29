@@ -22,14 +22,14 @@ from screenscribe.ui.theme import apply_theme
 from screenscribe.ui.main_window import MainWindow
 from screenscribe.ui.settings_dialog import SettingsDialog
 
-base = TranscriptSession.new("系统声音 · 测试输出", "zh")
+base = TranscriptSession.new("系统声音 · 测试输出")
 base.id = "20990102_120000"
 for i, t in enumerate(["大家好，欢迎收听今天的课程。", "今天我们来聊一聊人工智能在语音识别领域的应用。", "首先，请大家看屏幕上的第一张幻灯片。"]):
     base.add_sentence(Sentence(0.5 + i * 4.2, 4.0 + i * 4.2, t))
 base.notes = ""
 save_session(base)
 cfg = AppConfig(provider="自定义", base_url=mock.base_url, model="mock-chat", api_key=mock.api_key,
-                remember_key=True, language="zh", threads=4, last_session_id=base.id)
+                remember_key=True, last_session_id=base.id)
 cfg.save()
 sess_dir = profile / "documents" / "sessions"
 
@@ -83,8 +83,7 @@ CHUNK_MARK = "CUSTOM_CHUNK_MARKER_852"
 
 win = MainWindow(AppConfig.load())
 win.resize(1320, 860); win.show(); pump(0.2)
-assert pump_until(lambda: win.engine_ready, 15), "model not ready"
-pump(0.3)
+pump(0.5)
 try:
     # 1) 空笔记页入口
     win._select_tab(1); pump(0.3)
@@ -97,7 +96,7 @@ try:
     def edit_prompt(dlg, st):
         st["tab_on_open"] = dlg.stack.currentIndex()
         st["preset_on_open"] = dlg.preset_combo.currentText()
-        assert dlg.stack.currentIndex() == 1, "should open prompt tab"
+        assert dlg.stack.currentIndex() == 2, "should open prompt tab"
         assert dlg.preset_combo.currentText() == PRESET_DEFAULT
         dlg.preset_combo.setCurrentText("会议纪要")
         assert "会议纪要" in dlg.prompt_edit.toPlainText()
@@ -148,7 +147,7 @@ try:
         st2["tab"] = dlg.stack.currentIndex()
         st2["preset"] = dlg.preset_combo.currentText()
         st2["has_mark"] = MAIN_MARK in dlg.prompt_edit.toPlainText()
-        assert st2["tab"] == 1 and st2["preset"] == PRESET_CUSTOM and st2["has_mark"]
+        assert st2["tab"] == 2 and st2["preset"] == PRESET_CUSTOM and st2["has_mark"]
         dlg.reset_prompt_btn.click()
         st2["preset_after_reset_click"] = dlg.preset_combo.currentText()
         st2["main_after_reset"] = dlg.prompt_edit.toPlainText()

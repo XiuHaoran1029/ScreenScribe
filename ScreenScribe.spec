@@ -9,14 +9,13 @@ datas = []
 binaries = []
 hiddenimports = []
 
-for pkg in ("sherpa_onnx", "pyaudiowpatch"):
+for pkg in ("pyaudiowpatch",):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
     hiddenimports += h
 
 datas += [
-    (str(ROOT / "models"), "models"),
     (str(ROOT / "assets"), "assets"),
 ]
 

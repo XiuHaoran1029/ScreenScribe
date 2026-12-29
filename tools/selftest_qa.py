@@ -14,7 +14,8 @@ from screenscribe.config import AppConfig
 
 mock = MockLLM(delay=0.05)
 cfg = AppConfig(provider="自定义", base_url=mock.base_url, model="mock-chat", api_key=mock.api_key,
-                remember_key=True, language="zh", threads=4)
+                remember_key=True, asr_api_key=os.environ.get("DASHSCOPE_API_KEY", "").strip(),
+                asr_remember_key=True)
 cfg.save()
 report = ROOT / ".cache" / f"selftest_{target}_report.json"
 if report.exists():
@@ -28,7 +29,7 @@ else:
     cmd = [py, str(ROOT / "main.py")]
 cmd += ["--self-test", str(report), "--self-test-audio", str(audio)]
 try:
-    cp = subprocess.run(cmd, env=env, cwd=str(ROOT / ".cache"), timeout=75, capture_output=True, text=True)
+    cp = subprocess.run(cmd, env=env, cwd=str(ROOT / ".cache"), timeout=120, capture_output=True, text=True)
     print("TARGET:", target, "exit:", cp.returncode, flush=True)
     if cp.stdout.strip(): print("STDOUT:", cp.stdout.strip()[-800:], flush=True)
     if cp.stderr.strip(): print("STDERR:", cp.stderr.strip()[-800:], flush=True)
@@ -40,7 +41,7 @@ try:
             if isinstance(detail, dict):
                 detail = {kk: vv for kk, vv in detail.items() if kk not in ("sample", "bytes", "files")}
             print(f"  [{k}] ok={v.get('ok')} skipped={v.get('skipped', False)} sec={v.get('seconds')} detail={detail or v.get('error')}", flush=True)
-        samples = (rep["checks"].get("audio_recognition", {}).get("detail") or {}).get("sample") or []
+        samples = (rep["checks"].get("cloud_asr", {}).get("detail") or {}).get("sample") or []
         for s in samples: print("    SAMPLE:", s["start"], s["end"], s["text"], flush=True)
         print("MOCK requests:", len(mock.requests), "auth ok:", all(r["auth"] == f"Bearer {mock.api_key}" for r in mock.requests), flush=True)
     else:
