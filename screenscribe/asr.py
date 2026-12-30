@@ -4,7 +4,9 @@ from __future__ import annotations
 import base64
 import io
 import http.client
+import itertools
 import json
+import logging
 import math
 import queue
 import re
@@ -24,7 +26,23 @@ import numpy as np
 
 from .audio import AudioSource, CaptureThread
 from .config import ASR_DEFAULT_ENDPOINT, ASR_DEFAULT_MODEL
+from .logging_setup import get_logger, log_event
 from .paths import asset_path
+
+logger = get_logger("asr")
+_SESSION_SEQ = itertools.count(1)
+
+
+def _host_of(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url or "").hostname or ""
+    except Exception:
+        return ""
+
+
+def _short_error(err, limit: int = 160) -> str:
+    s = str(err or "").replace("\r", " ").replace("\n", " ").strip()
+    return s if len(s) <= limit else s[: limit - 3] + "..."
 
 ASR_SAMPLE_RATE = 16000
 ASR_MODEL_SHORT = "qwen-audio-3.0-asr-flash"
@@ -310,16 +328,28 @@ def _http_post_raw(endpoint: str, body: bytes, headers: dict, timeout: float) ->
     raise AsrError("云端识别请求失败")
 
 
-def _post_asr(cfg: CloudAsrConfig, wav_bytes: bytes) -> tuple[dict, float]:
-    """单次请求云端识别；按 HTTP 状态与错误体抛出不同异常。"""
+def _post_asr(cfg: CloudAsrConfig, wav_bytes: bytes, *, log_ctx: dict | None = None,
+               attempt: int = 1, max_attempts: int = 1) -> tuple[dict, float]:
+    """单次请求云端识别；按 HTTP 状态与错误体抛出不同异常，并记录状态码/耗时/重试元数据。"""
     endpoint = (cfg.endpoint or "").strip()
     key = (cfg.api_key or "").strip()
     model = (cfg.model or "").strip()
+    ctx = dict(log_ctx or {})
+    base_fields = dict(ctx, attempt=attempt, max_attempts=max_attempts, retry=attempt - 1)
+
+    def log_http(level: int, status, result: str, elapsed_ms: float | None = None, error: str | None = None):
+        log_event(logger, level, "asr_http", **base_fields, status=status, result=result,
+                  elapsed_ms=round(elapsed_ms, 1) if elapsed_ms is not None else None,
+                  error=_short_error(error) if error else None)
+
     if not endpoint.startswith(("http://", "https://")):
+        log_event(logger, logging.ERROR, "asr_config_error", **ctx, reason="invalid_endpoint")
         raise AsrFatalError("云端识别接口地址需以 https:// 或 http:// 开头，请在设置 → 云端识别中检查")
     if not key:
+        log_event(logger, logging.ERROR, "asr_config_error", **ctx, reason="missing_api_key")
         raise AsrFatalError("未配置云端语音识别 API Key，请在设置 → 云端识别中填写")
     if not model:
+        log_event(logger, logging.ERROR, "asr_config_error", **ctx, reason="missing_model")
         raise AsrFatalError("未配置云端语音识别模型名称，请在设置 → 云端识别中填写")
     audio_uri = "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii")
     payload = {
@@ -334,71 +364,112 @@ def _post_asr(cfg: CloudAsrConfig, wav_bytes: bytes) -> tuple[dict, float]:
         "X-DashScope-SSE": "disable",
         "Accept": "application/json",
         "Connection": "keep-alive",
-        "User-Agent": "ScreenScribe/2.0",
+        "User-Agent": "ScreenScribe/2.1",
     }
     t0 = time.perf_counter()
     try:
         status, _resp_headers, raw = _http_post_raw(endpoint, body, headers, float(cfg.timeout))
     except (socket.timeout, TimeoutError):
+        log_http(logging.WARNING, "timeout", "transport_error", (time.perf_counter() - t0) * 1000.0, "请求超时")
         raise AsrError("云端识别请求超时，请检查网络后重试") from None
     except ssl.SSLError as e:
-        raise AsrError(f"云端识别 TLS/证书校验失败：{_redact(str(e), key)[:200]}") from None
+        detail = _redact(str(e), key)[:200]
+        log_http(logging.WARNING, "tls_error", "transport_error", (time.perf_counter() - t0) * 1000.0, detail)
+        raise AsrError(f"云端识别 TLS/证书校验失败：{detail}") from None
     except Exception as e:
-        raise AsrError(f"无法连接云端识别服务：{_redact(str(e), key)[:200]}") from None
+        detail = _redact(str(e), key)[:200]
+        log_http(logging.WARNING, "network_error", "transport_error", (time.perf_counter() - t0) * 1000.0, detail)
+        raise AsrError(f"无法连接云端识别服务：{detail}") from None
     elapsed = time.perf_counter() - t0
     http = int(status or 200)
     if http >= 400:
         code, msg, rid = _parse_error(raw)
         msg = _redact(msg, key)[:240]
         suffix = f"（request_id: {rid}）" if rid else ""
+        err_text = f"HTTP {http} {code + ' ' if code else ''}{msg}".strip()
         if http == 400:
             low = (msg + " " + code).lower()
             if not code and not msg:
+                log_http(logging.INFO, 400, "no_speech", elapsed * 1000.0)
                 raise AsrNoSpeechError("该段音频未检测到可识别语音（HTTP 400 空响应）")
             if any(k in low for k in ("no speech", "no valid", "silence", "empty", "too short", "audio duration", "no audio")):
+                log_http(logging.INFO, 400, "no_speech", elapsed * 1000.0, err_text)
                 raise AsrNoSpeechError(f"该段音频未检测到可识别语音：{msg or code}")
+            log_http(logging.WARNING, 400, "error", elapsed * 1000.0, err_text)
             raise AsrError(f"云端识别未接受该段音频（HTTP 400）：{msg or code}{suffix}")
         if http == 401:
+            log_http(logging.ERROR, 401, "fatal", elapsed * 1000.0, err_text)
             raise AsrFatalError("云端语音识别 API Key 无效（HTTP 401）。请在设置 → 云端识别中检查密钥。")
         if http == 403:
+            log_http(logging.ERROR, 403, "fatal", elapsed * 1000.0, err_text)
             raise AsrFatalError(f"云端语音识别没有访问权限（HTTP 403）：{msg or 'AccessDenied'}{suffix}")
         if http == 404:
+            log_http(logging.ERROR, 404, "fatal", elapsed * 1000.0, err_text)
             raise AsrFatalError(f"云端识别接口地址或模型不存在（HTTP 404）：{msg or 'NotFound'}{suffix}")
         if http == 429:
+            log_http(logging.WARNING, 429, "retryable", elapsed * 1000.0, err_text)
             raise AsrError(f"云端识别请求过于频繁或额度不足（HTTP 429）：{msg or 'TooManyRequests'}{suffix}")
         if 500 <= http <= 599:
+            log_http(logging.WARNING, http, "retryable", elapsed * 1000.0, err_text)
             raise AsrError(f"云端识别服务暂时不可用（HTTP {http}）：{msg or 'ServerError'}{suffix}")
+        log_http(logging.ERROR, http, "error", elapsed * 1000.0, err_text)
         raise AsrError(f"云端识别请求失败（HTTP {http}）：{msg or code or '未知错误'}{suffix}")
     try:
         obj = json.loads(raw)
     except Exception:
+        log_http(logging.WARNING, http, "invalid_response", elapsed * 1000.0, "返回不是有效 JSON")
         raise AsrError("云端识别返回的不是有效 JSON") from None
     if not isinstance(obj, dict):
+        log_http(logging.WARNING, http, "invalid_response", elapsed * 1000.0, "返回不是 JSON 对象")
         raise AsrError("云端识别返回格式异常")
     has_text = bool(obj.get("text")) or bool((obj.get("output") or {}).get("text") if isinstance(obj.get("output"), dict) else False)
     if obj.get("code") and not obj.get("output") and not has_text:
         code = str(obj.get("code") or "")
         msg = _redact(str(obj.get("message") or ""), key)[:240]
         if code.lower() in ("invalidapikey", "accessdenied"):
+            log_http(logging.ERROR, http, "fatal", elapsed * 1000.0, f"{code} {msg}")
             raise AsrFatalError(f"云端语音识别 API Key 无效：{msg or code}")
+        log_http(logging.WARNING, http, "service_error", elapsed * 1000.0, f"{code} {msg}")
         raise AsrError(f"云端识别返回错误：{msg or code}")
+    log_http(logging.INFO, 200, "ok", elapsed * 1000.0)
     return obj, elapsed
 
 
-def _request_asr(cfg: CloudAsrConfig, wav_bytes: bytes) -> tuple[dict, float]:
+def _request_asr(cfg: CloudAsrConfig, wav_bytes: bytes, *, log_ctx: dict | None = None) -> tuple[dict, float]:
     """带重试的请求：仅对网络/限流/5xx 等一般错误重试，401/404 等致命错误不重试。"""
     attempts = max(0, int(cfg.max_retries)) + 1
+    ctx = dict(log_ctx or {})
     last: AsrError | None = None
+    total_t0 = time.perf_counter()
+
+    def total_ms() -> float:
+        return round((time.perf_counter() - total_t0) * 1000.0, 1)
+
     for i in range(attempts):
         try:
-            return _post_asr(cfg, wav_bytes)
-        except (AsrFatalError, AsrNoSpeechError):
+            obj, elapsed = _post_asr(cfg, wav_bytes, log_ctx=ctx, attempt=i + 1, max_attempts=attempts)
+            log_event(logger, logging.INFO, "asr_request_done", **ctx, attempts=i + 1, retries=i,
+                      status=200, total_elapsed_ms=total_ms())
+            return obj, elapsed
+        except AsrNoSpeechError as e:
+            log_event(logger, logging.INFO, "asr_request_done", **ctx, attempts=i + 1, retries=i,
+                      status=400, result="no_speech", total_elapsed_ms=total_ms())
+            raise
+        except AsrFatalError as e:
+            log_event(logger, logging.ERROR, "asr_request_failed", **ctx, attempts=i + 1, retries=i,
+                      result="fatal", total_elapsed_ms=total_ms(), error=_short_error(e))
             raise
         except AsrError as e:
             last = e
             if i + 1 < attempts:
-                time.sleep(min(4.0, 0.8 * (2 ** i)))
+                delay = min(4.0, 0.8 * (2 ** i))
+                log_event(logger, logging.WARNING, "asr_retry", **ctx, attempt=i + 1, retries=i + 1,
+                          next_attempt=i + 2, max_attempts=attempts, sleep_ms=round(delay * 1000),
+                          error=_short_error(e))
+                time.sleep(delay)
     assert last is not None
+    log_event(logger, logging.ERROR, "asr_request_failed", **ctx, attempts=attempts, retries=attempts - 1,
+              result="error", total_elapsed_ms=total_ms(), error=_short_error(last))
     raise last
 
 
@@ -536,11 +607,23 @@ def parse_asr_response(obj: dict, offset_s: float = 0.0, audio_duration_s: float
 
 
 def recognize_wav_bytes(cfg: CloudAsrConfig, wav_bytes: bytes, offset_s: float = 0.0,
-                        duration_s: float | None = None) -> tuple[list[Sentence], float]:
-    """识别一段 WAV（16 kHz 单声道 PCM16），返回 (句级 Sentence 列表, 请求耗时秒)。"""
-    obj, elapsed = _request_asr(cfg, wav_bytes)
+                        duration_s: float | None = None,
+                        log_ctx: dict | None = None) -> tuple[list[Sentence], float]:
+    """识别一段 WAV（16 kHz 单声道 PCM16），返回 (句级 Sentence 列表, 请求耗时秒)。
+
+    log_ctx 只放安全元数据（purpose / seg_start / seg_end / audio_ms 等），绝不放音频或文字。
+    """
     dur = float(duration_s) if duration_s is not None else _wav_duration_s(wav_bytes)
-    return parse_asr_response(obj, offset_s=offset_s, audio_duration_s=dur), elapsed
+    ctx = {"purpose": "asr"}
+    if log_ctx:
+        ctx.update(log_ctx)
+    ctx.setdefault("audio_ms", round(dur * 1000.0, 1))
+    ctx.setdefault("seg_start", round(float(offset_s), 2))
+    obj, elapsed = _request_asr(cfg, wav_bytes, log_ctx=ctx)
+    sentences = parse_asr_response(obj, offset_s=offset_s, audio_duration_s=dur)
+    log_event(logger, logging.INFO, "asr_result", **ctx, sentences=len(sentences),
+              text_chars=sum(len(s.text) for s in sentences))
+    return sentences, elapsed
 
 
 def recognize_samples(cfg: CloudAsrConfig, samples: np.ndarray, offset_s: float = 0.0,
@@ -558,7 +641,7 @@ def test_asr_connection(cfg: CloudAsrConfig) -> dict:
     wav = probe.read_bytes()
     test_cfg = CloudAsrConfig(endpoint=cfg.endpoint, api_key=cfg.api_key, model=cfg.model,
                               timeout=min(float(cfg.timeout or 20.0), 20.0), max_retries=1)
-    sentences, elapsed = recognize_wav_bytes(test_cfg, wav)
+    sentences, elapsed = recognize_wav_bytes(test_cfg, wav, log_ctx={"purpose": "asr_test", "probe": True})
     text = "".join(s.text for s in sentences).strip()
     if not text:
         raise AsrError("接口已响应，但测试语音没有识别出文字，请检查模型或音频格式")
@@ -762,6 +845,9 @@ class CloudStreamingEngine:
         self._audio_stop_signalled = False
         self._total_seconds = 0.0
         self._sentence_count = 0
+        self._error_count = 0
+        self._request_count = 0
+        self._session_id = 0
 
     # ---------- events ----------
     def _emit(self, name: str, payload=None):
@@ -782,8 +868,10 @@ class CloudStreamingEngine:
     # ---------- lifecycle ----------
     def start(self, source: AudioSource | None) -> None:
         if not self.endpoint.startswith(("http://", "https://")):
+            log_event(logger, logging.ERROR, "session_start_failed", reason="invalid_endpoint")
             raise RuntimeError("云端识别接口地址无效，请在设置 → 云端识别中检查")
         if not self.api_key:
+            log_event(logger, logging.ERROR, "session_start_failed", reason="missing_api_key")
             raise RuntimeError("未配置云端识别 API Key，请在设置 → 云端识别中填写")
         with self._lock:
             if self._active:
@@ -793,6 +881,9 @@ class CloudStreamingEngine:
             self._audio_stop_signalled = False
             self._total_seconds = 0.0
             self._sentence_count = 0
+            self._error_count = 0
+            self._request_count = 0
+            self._session_id = next(_SESSION_SEQ)
             self._stop_event = threading.Event()
             self._audio_queue = queue.Queue()
             self._seg_queue = queue.Queue()
@@ -802,6 +893,9 @@ class CloudStreamingEngine:
             self._audio_thread.start()
             self._recog_thread.start()
             self._capture.start()
+        log_event(logger, logging.INFO, "session_start", session=self._session_id, model=self.model,
+                  endpoint_host=_host_of(self.endpoint), source=(source.label if source is not None else "-"),
+                  max_segment_s=self._seg_kwargs.get("max_segment_s"), max_retries=self.max_retries)
         self._emit("started", {"model": self.model, "endpoint": self.endpoint})
 
     def _on_chunk(self, mono: np.ndarray, rate: int) -> None:
@@ -810,6 +904,8 @@ class CloudStreamingEngine:
             q.put((mono, rate))
 
     def _on_capture_error(self, message: str) -> None:
+        self._error_count += 1
+        log_event(logger, logging.ERROR, "capture_error", session=self._session_id, error=_short_error(message))
         self._emit("error", message)
         self._signal_audio_stop()
 
@@ -830,6 +926,9 @@ class CloudStreamingEngine:
             cap = self._capture
             audio_thread = self._audio_thread
             recog_thread = self._recog_thread
+            session_id = self._session_id
+            pending = self._seg_queue.qsize() if self._seg_queue is not None else 0
+        log_event(logger, logging.INFO, "session_stop_requested", session=session_id, pending_segments=pending)
         if stop_event is not None:
             stop_event.set()
         if cap is not None:
@@ -847,10 +946,19 @@ class CloudStreamingEngine:
         cfg = CloudAsrConfig(endpoint=self.endpoint, api_key=self.api_key, model=self.model,
                              timeout=self.request_timeout, max_retries=self.max_retries)
         wav = wav_bytes_from_float(seg.samples, ASR_SAMPLE_RATE)
-        sentences, _elapsed = recognize_wav_bytes(cfg, wav, offset_s=seg.start_s, duration_s=seg.duration_s)
+        sentences, _elapsed = recognize_wav_bytes(
+            cfg, wav, offset_s=seg.start_s, duration_s=seg.duration_s,
+            log_ctx={"purpose": "segment", "session": self._session_id,
+                     "seg_start": round(seg.start_s, 2), "seg_end": round(seg.end_s, 2)},
+        )
         return sentences
 
     # ---------- workers ----------
+    def _log_segment_detected(self, seg: AudioSegment):
+        log_event(logger, logging.INFO, "segment_detected", session=self._session_id,
+                  seg_start=round(seg.start_s, 2), seg_end=round(seg.end_s, 2),
+                  duration_ms=round(seg.duration_s * 1000.0, 1), reason=seg.reason)
+
     def _audio_worker(self) -> None:
         seg = EnergySegmenter(**self._seg_kwargs)
         aq = self._audio_queue
@@ -880,6 +988,7 @@ class CloudStreamingEngine:
                         rms = 0.0
                     self._emit("level", min(1.0, (rms / 0.16) ** 0.65))
                 for s in seg.feed(x):
+                    self._log_segment_detected(s)
                     sq.put(s)
                 if seg.speech_active != last_speech:
                     last_speech = seg.speech_active
@@ -890,12 +999,15 @@ class CloudStreamingEngine:
                     self._emit("clock", self._total_seconds)
             if not self._fatal:
                 for s in seg.flush():
+                    self._log_segment_detected(s)
                     sq.put(s)
             if last_speech:
                 self._emit("speech", False)
             self._total_seconds = total / float(ASR_SAMPLE_RATE)
             self._emit("clock", self._total_seconds)
         except Exception as e:
+            self._error_count += 1
+            log_event(logger, logging.ERROR, "segmenter_error", session=self._session_id, error=_short_error(e))
             self._emit("error", f"音频分段出错：{e}")
         finally:
             sq.put(None)
@@ -911,33 +1023,67 @@ class CloudStreamingEngine:
                 if self._fatal:
                     continue
                 seg: AudioSegment = item
+                self._request_count += 1
+                pending = sq.qsize()
+                t0 = time.perf_counter()
                 self._emit("recognizing", {"start": round(seg.start_s, 3), "end": round(seg.end_s, 3)})
+                log_event(logger, logging.INFO, "segment_recognize_start", session=self._session_id,
+                          request=self._request_count, seg_start=round(seg.start_s, 2),
+                          seg_end=round(seg.end_s, 2), duration_ms=round(seg.duration_s * 1000.0, 1),
+                          pending_segments=pending)
                 try:
                     sentences = self._recognizer(seg)
-                except AsrNoSpeechError:
+                except AsrNoSpeechError as e:
+                    log_event(logger, logging.INFO, "segment_no_speech", session=self._session_id,
+                              request=self._request_count, seg_start=round(seg.start_s, 2),
+                              seg_end=round(seg.end_s, 2),
+                              elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                              error=_short_error(e))
                     self._emit("partial_clear", None)
                     continue
                 except AsrFatalError as e:
                     self._fatal = True
+                    self._error_count += 1
+                    log_event(logger, logging.ERROR, "segment_recognize_fatal", session=self._session_id,
+                              request=self._request_count, seg_start=round(seg.start_s, 2),
+                              seg_end=round(seg.end_s, 2),
+                              elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                              error=_short_error(e))
                     self._emit("error", str(e))
                     self._stop_capture_after_fatal()
                     break
                 except Exception as e:
+                    self._error_count += 1
+                    log_event(logger, logging.WARNING, "segment_recognize_error", session=self._session_id,
+                              request=self._request_count, seg_start=round(seg.start_s, 2),
+                              seg_end=round(seg.end_s, 2),
+                              elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                              error=_short_error(e))
                     self._emit("error", f"云端识别出错（{format_timestamp(seg.start_s)}–{format_timestamp(seg.end_s)}）：{e}")
                     self._emit("partial_clear", None)
                     continue
+                n_sent = sum(1 for s in (sentences or []) if isinstance(s, Sentence))
+                log_event(logger, logging.INFO, "segment_recognize_done", session=self._session_id,
+                          request=self._request_count, seg_start=round(seg.start_s, 2),
+                          seg_end=round(seg.end_s, 2), sentences=n_sent,
+                          elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1))
                 self._emit("partial_clear", None)
                 for s in sentences or []:
                     if isinstance(s, Sentence):
                         processed += 1
                         self._emit("sentence", s)
         except Exception as e:
+            self._error_count += 1
+            log_event(logger, logging.ERROR, "recognize_worker_error", session=self._session_id, error=_short_error(e))
             self._emit("error", f"云端识别线程出错：{e}")
         finally:
             self._sentence_count = processed
             self._emit("partial_clear", None)
             with self._lock:
                 self._active = False
+            log_event(logger, logging.INFO, "session_stop", session=self._session_id,
+                      seconds=round(self._total_seconds, 3), requests=self._request_count,
+                      sentences=processed, errors=self._error_count)
             self._emit("stopped", {"seconds": round(self._total_seconds, 3), "sentences": processed})
 
     def _stop_capture_after_fatal(self) -> None:

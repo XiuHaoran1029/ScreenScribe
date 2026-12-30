@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import time
@@ -20,6 +21,9 @@ from .audio import CaptureThread, list_sources
 from .config import (
     ASR_DEFAULT_MODEL, AppConfig, encrypt_secret, decrypt_secret,
 )
+from .logging_setup import get_logger, log_event
+
+logger = get_logger("selftest")
 from .paths import config_path, is_frozen
 from .store import TranscriptSession, load_session, notes_export_markdown, save_session, transcript_markdown
 from .summarizer import (
@@ -57,13 +61,18 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
         t0 = time.perf_counter()
         try:
             detail = fn()
+            secs = round(time.perf_counter() - t0, 3)
             if isinstance(detail, dict) and detail.get("skipped"):
-                checks[name] = {"ok": True, "skipped": True, "detail": detail.get("message", ""), "seconds": round(time.perf_counter() - t0, 3)}
+                checks[name] = {"ok": True, "skipped": True, "detail": detail.get("message", ""), "seconds": secs}
+                log_event(logger, logging.INFO, "selftest_check", check=name, ok=True, skipped=True, seconds=secs)
             else:
-                checks[name] = {"ok": True, "detail": detail, "seconds": round(time.perf_counter() - t0, 3)}
+                checks[name] = {"ok": True, "detail": detail, "seconds": secs}
+                log_event(logger, logging.INFO, "selftest_check", check=name, ok=True, skipped=False, seconds=secs)
             return True
         except Exception as e:
-            checks[name] = {"ok": False, "error": str(e), "seconds": round(time.perf_counter() - t0, 3)}
+            secs = round(time.perf_counter() - t0, 3)
+            checks[name] = {"ok": False, "error": str(e), "seconds": secs}
+            log_event(logger, logging.WARNING, "selftest_check", check=name, ok=False, seconds=secs, error=str(e))
             return False
 
     cfg = AppConfig.load()
@@ -240,6 +249,9 @@ def run_self_test(report_path: str, audio_path: str | None = None) -> int:
 
     report["ok"] = all(c.get("ok") for c in checks.values())
     report["total_seconds"] = round(time.perf_counter() - t_all, 2)
+    log_event(logger, logging.INFO if report["ok"] else logging.ERROR, "selftest_done", ok=report["ok"],
+              checks=len(checks), failed=sum(1 for c in checks.values() if not c.get("ok")),
+              total_seconds=report["total_seconds"])
     out = Path(report_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".tmp")

@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import socket
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 
 from .asr import Sentence, format_timestamp
+from .logging_setup import get_logger, log_event
+
+logger = get_logger("llm")
 
 DEFAULT_TIMEOUT = 120
 CHUNK_CHARS = 5200
@@ -71,8 +77,25 @@ class _RetryWithoutTemperature(Exception):
     pass
 
 
+def _status_from_error(err: Exception):
+    m = re.search(r"HTTP (\d{3})", str(err))
+    if m:
+        return int(m.group(1))
+    s = str(err)
+    if "超时" in s:
+        return "timeout"
+    if "TLS" in s or "证书" in s:
+        return "tls_error"
+    if "无法连接" in s:
+        return "network_error"
+    if "空内容" in s or "JSON" in s or "格式异常" in s:
+        return 200
+    return "error"
+
+
 def chat_completion(cfg: LLMConfig, messages: list[dict], *, timeout: int = DEFAULT_TIMEOUT,
-                    max_tokens: int | None = None, allow_empty_truncated: bool = False) -> str:
+                    max_tokens: int | None = None, allow_empty_truncated: bool = False,
+                    purpose: str = "chat") -> str:
     url = normalize_chat_url(cfg.base_url)
     api_key = (cfg.api_key or "").strip()
     model = (cfg.model or "").strip()
@@ -94,7 +117,7 @@ def chat_completion(cfg: LLMConfig, messages: list[dict], *, timeout: int = DEFA
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "ScreenScribe/1.1",
+            "User-Agent": "ScreenScribe/2.1",
         })
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -153,17 +176,48 @@ def chat_completion(cfg: LLMConfig, messages: list[dict], *, timeout: int = DEFA
             raise SummaryError("模型返回了空内容，请稍后重试或更换模型。")
         return content
 
+    # 日志只记录 provider/model/purpose/status/耗时/重试次数/字符数，绝不记录提示词、转写稿或模型回复内容
+    meta = {"provider": cfg.provider, "model": model, "purpose": purpose}
+
+    def log_llm(level: int, event: str, **fields):
+        log_event(logger, level, event, **meta, **fields)
+
+    started = time.perf_counter()
     try:
-        return _do_request(True)
+        content = _do_request(True)
     except _RetryWithoutTemperature:
-        return _do_request(False)
+        t_first = time.perf_counter() - started
+        log_llm(logging.INFO, "llm_http", attempt=1, retries=0, status=400,
+                result="retry_without_temperature", elapsed_ms=round(t_first * 1000.0, 1))
+        log_llm(logging.WARNING, "llm_retry", attempt=1, retries=1, next_attempt=2, reason="temperature_unsupported")
+        retry_started = time.perf_counter()
+        try:
+            content = _do_request(False)
+        except SummaryError as e:
+            log_llm(logging.ERROR, "llm_request_failed", attempts=2, retries=1,
+                    status=_status_from_error(e), elapsed_ms=round((time.perf_counter() - retry_started) * 1000.0, 1),
+                    total_elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1), error=str(e))
+            raise
+        log_llm(logging.INFO, "llm_request_done", attempts=2, retries=1, status=200, result="ok",
+                elapsed_ms=round((time.perf_counter() - retry_started) * 1000.0, 1),
+                total_elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1), chars=len(content))
+        return content
+    except SummaryError as e:
+        log_llm(logging.ERROR, "llm_request_failed", attempts=1, retries=0, status=_status_from_error(e),
+                elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1),
+                total_elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1), error=str(e))
+        raise
+    log_llm(logging.INFO, "llm_request_done", attempts=1, retries=0, status=200, result="ok",
+            elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1),
+            total_elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1), chars=len(content))
+    return content
 
 
 def test_connection(cfg: LLMConfig, timeout: int = 40) -> str:
     reply = chat_completion(cfg, [
         {"role": "system", "content": "你是一个连接测试助手。"},
         {"role": "user", "content": "请只回复四个字：连接成功"},
-    ], timeout=timeout, max_tokens=64, allow_empty_truncated=True)
+    ], timeout=timeout, max_tokens=64, allow_empty_truncated=True, purpose="connection_test")
     reply = reply.strip().replace("\n", " ")
     if not reply:
         # 推理型模型可能把 64 个 token 都花在思考上，finish_reason=length 仍说明鉴权与协议正常
@@ -431,7 +485,7 @@ def summarize(cfg: LLMConfig, sentences: list[Sentence], *,
         raw = chat_completion(cfg, [
             {"role": "system", "content": main_system},
             {"role": "user", "content": "以下是语音转写稿：\n\n" + "\n".join(lines)},
-        ], timeout=timeout)
+        ], timeout=timeout, purpose="summary_single")
         check_cancel()
         return _ensure_heading(raw)
 
@@ -443,7 +497,7 @@ def summarize(cfg: LLMConfig, sentences: list[Sentence], *,
         part = chat_completion(cfg, [
             {"role": "system", "content": chunk_system},
             {"role": "user", "content": f"这是第 {i}/{len(chunks)} 段转写：\n\n" + "\n".join(chunk)},
-        ], timeout=timeout)
+        ], timeout=timeout, purpose="summary_chunk")
         partials.append(f"### 片段 {i}\n{part.strip()}")
     check_cancel()
     report("正在汇总为完整笔记…", len(chunks) + 1, len(chunks) + 1)
@@ -457,12 +511,12 @@ def summarize(cfg: LLMConfig, sentences: list[Sentence], *,
             squeezed.append(chat_completion(cfg, [
                 {"role": "system", "content": chunk_system},
                 {"role": "user", "content": "以下是分段速记，请进一步压缩要点并保留时间戳：\n\n" + g},
-            ], timeout=timeout))
+            ], timeout=timeout, purpose="summary_compress"))
         joined = "\n\n".join(squeezed)
     raw = chat_completion(cfg, [
         {"role": "system", "content": final_system},
         {"role": "user", "content": "以下是各时间段的分段速记（按时间顺序）：\n\n" + joined},
-    ], timeout=timeout)
+    ], timeout=timeout, purpose="summary_final")
     return _ensure_heading(raw)
 
 

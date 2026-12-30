@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import logging
 import os
 import re
 import statistics
@@ -32,6 +33,7 @@ sys.path.insert(0, str(ROOT))
 
 from screenscribe.asr import ASR_SAMPLE_RATE, CloudStreamingEngine, resample_to_16k  # noqa: E402
 from screenscribe.config import ASR_DEFAULT_ENDPOINT, ASR_DEFAULT_MODEL, AppConfig  # noqa: E402
+from screenscribe.logging_setup import get_logger, log_event, setup_logging  # noqa: E402
 
 
 def read_wav_16k(path: Path) -> np.ndarray:
@@ -117,6 +119,8 @@ def main(argv=None) -> int:
     ap.add_argument("--min-similarity", type=float, default=0.85, help="有参考文本时的最低字符相似度")
     args = ap.parse_args(argv)
 
+    setup_logging()
+    tool_log = get_logger("tool.audio_test")
     cfg = AppConfig.load()
     key = (cfg.asr_api_key or "").strip() or os.environ.get("DASHSCOPE_API_KEY", "").strip()
     endpoint = (args.endpoint or cfg.asr_endpoint or ASR_DEFAULT_ENDPOINT).strip()
@@ -154,6 +158,8 @@ def main(argv=None) -> int:
 
     eng = CloudStreamingEngine(endpoint=endpoint, api_key=key, model=model, emit=emit, capture_factory=factory,
                                max_segment_s=args.max_segment)
+    log_event(tool_log, logging.INFO, "audio_test_start", audio_file=wav_path.name, audio_seconds=round(audio_s, 2),
+              speed=args.speed, model=model, reference=bool(ref_text))
     print(f"开始测试：{wav_path.name}  audio={audio_s:.1f}s  speed={args.speed}x  model={model}", flush=True)
     eng.start(None)
     # 等待音频回放完毕
@@ -263,6 +269,8 @@ def main(argv=None) -> int:
     if similarity is not None:
         print(f"字符相似度：{similarity:.4f}（参考 {ref_sentences} 句 / 识别 {len(sentences)} 句）")
     print("检查项：" + ", ".join(f"{k}={'OK' if v else 'FAIL'}" for k, v in checks.items()))
+    log_event(tool_log, logging.INFO if ok else logging.ERROR, "audio_test_done", ok=ok, requests=len(recognizing),
+              sentences=len(sentences), errors=len(errors), similarity=similarity, wall_seconds=round(t_end - t_start, 2))
     print("RESULT: " + ("PASS" if ok else "FAIL"), flush=True)
     return 0 if ok else 1
 

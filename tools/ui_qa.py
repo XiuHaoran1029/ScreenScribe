@@ -19,7 +19,10 @@ from screenscribe.config import AppConfig
 from screenscribe.ui.theme import apply_theme
 from screenscribe.ui.main_window import MainWindow
 from screenscribe.ui.settings_dialog import SettingsDialog
+from screenscribe.logging_setup import setup_logging
 import winsound
+
+setup_logging()
 
 ASR_KEY = os.environ.get("DASHSCOPE_API_KEY", "").strip()
 if not ASR_KEY:

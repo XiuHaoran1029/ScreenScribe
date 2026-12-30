@@ -1,4 +1,4 @@
-# 声迹 ScreenScribe v2.0.0
+# 声迹 ScreenScribe v2.1.0
 
 > 把屏幕里的话语，落成纸上的笔记。
 
@@ -6,7 +6,9 @@
 
 声迹 ScreenScribe 是一款面向网课、会议、视频与直播场景的 **屏幕声音转写 + Markdown 笔记** 桌面工具：它采集电脑正在播放的声音（或麦克风输入），在本地按停顿切成句子级音频片段，调用云端语音识别模型返回带 **词级时间戳** 的文字，再按句落成带起止时间的转写稿；随后使用你自己的 API Key，通过任意 OpenAI 兼容接口把转写稿整理成可编辑、可导出的 Markdown 笔记。提示词可以完全自定义。
 
-> **v2.0.0 变更**：移除了内置的本地语音识别模型（SenseVoice / Silero / sherpa-onnx / onnxruntime），改为 **云端语音识别 API**（默认 `qwen-audio-3.0-asr-flash`）。程序体积从约 384 MB 降到约 124 MB（zip 约 48 MB），安装包不再包含任何模型权重，也不再需要下载模型。
+> **v2.1.0 变更**：新增统一滚动文件日志 `%APPDATA%\ScreenScribe\logs\app.log`（单文件 2 MiB，保留 5 个归档）。只记录状态码、耗时、重试次数、片段起止时间、错误摘要等运行元数据；**不记录 API Key、音频数据、转写全文、提示词全文与模型回复全文**。主界面左侧新增「打开日志目录」。
+>
+> **v2.0.0 变更**：移除了内置的本地语音识别模型（SenseVoice / Silero / sherpa-onnx / onnxruntime），改为 **云端语音识别 API**（默认 `qwen-audio-3.0-asr-flash`）。程序体积从约 384 MB 降到约 125 MB（zip 约 48.7 MB），安装包不再包含任何模型权重，也不再需要下载模型。
 
 - **无需显卡与本地模型**：只依赖 NumPy、Qt 与 PortAudio；首次运行不需要下载几百 MB 的模型文件。
 - **句子级时间戳来自云端词级结果**：优先使用接口返回的 `words.begin_time / end_time` 与标点还原句界，句首句尾更准确。
@@ -48,6 +50,7 @@
 | 自定义提示词 | 通用笔记 / 会议纪要 / 待办清单 / 学习提纲预设；可自由改写主提示词与长文分段提示词 |
 | 编辑与导出 | Markdown 源稿与排版预览（宋体 / Times New Roman 小四、纯黑、首行缩进两字符）；复制、导出 `.md` |
 | 双密钥保护 | 笔记生成 Key 与云端 ASR Key 独立记忆；DPAPI 加密保存，不落明文；ASR Key 也可改用环境变量 `DASHSCOPE_API_KEY` |
+| 统一滚动日志 | `%APPDATA%\ScreenScribe\logs\app.log`，2 MiB × 5 滚动；记录 ASR/LLM 请求的状态码、耗时、重试次数与会话/分段元数据，自动脱敏，不写 Key、音频与文字内容 |
 | 诊断自检 | `--self-test` 无界面检查配置加密、提示词模板、回环采集、真实云端识别、存档与笔记 API 连通性 |
 
 ---
@@ -111,7 +114,7 @@ $env:DASHSCOPE_API_KEY = "你的 ASR API Key"
 
 ### 方式二：使用打包版 exe
 
-如果你已经拿到 `ScreenScribe_v2.0.0_win64.zip`（约 48 MB）：
+如果你已经拿到 `ScreenScribe_v2.1.0_win64.zip`（约 48.7 MB）：
 
 1. **完整解压**到一个普通目录；
 2. 保留 `ScreenScribe.exe` 与 `_internal` 文件夹在同一级；
@@ -132,8 +135,8 @@ $env:DASHSCOPE_API_KEY = "你的 ASR API Key"
 
 产物：
 
-- `dist\ScreenScribe\ScreenScribe.exe`（程序目录约 124 MB；不再包含本地模型）
-- `release\ScreenScribe_v2.0.0_win64.zip`（约 48 MB）
+- `dist\ScreenScribe\ScreenScribe.exe`（程序目录约 125 MB；不再包含本地模型）
+- `release\ScreenScribe_v2.1.0_win64.zip`（约 48.7 MB）
 
 ---
 
@@ -248,6 +251,46 @@ $env:DASHSCOPE_API_KEY = "你的 ASR API Key"
 
 ---
 
+## 日志系统（v2.1.0 新增）
+
+统一使用 Python 标准库 `logging` + `RotatingFileHandler`，模块见 `screenscribe/logging_setup.py`。
+
+- **文件位置**：`%APPDATA%\ScreenScribe\logs\app.log`；设置 `SCREENSCRIBE_DATA_DIR` 时为 `<该目录>\config\logs\app.log`。
+- **滚动策略**：单文件上限 **2 MiB**，保留 **5 个历史归档**（`app.log.1` … `app.log.5`），UTF-8 编码；每行格式为 `时间 级别 logger事件 key=value …`。
+- **打开方式**：主界面左侧「打开日志目录」按钮；或直接在资源管理器地址栏输入 `%APPDATA%\ScreenScribe\logs`。
+- **记录内容**：
+
+| 事件（event=） | 记录的关键字段（不含内容） |
+| --- | --- |
+| `app_start` / `app_exit` / `process_start` / `process_exit` | 版本、是否冻结为 exe、日志路径、退出码 |
+| `asr_http`（每次尝试一行） | `purpose`、`attempt`、`max_attempts`、`retry`、`status`（HTTP 状态码，或 timeout / network_error / tls_error）、`result`、`elapsed_ms`、`seg_start`、`seg_end`、`audio_ms`、错误摘要 |
+| `asr_retry` | 第几次尝试触发重试、`retries`、`next_attempt`、`sleep_ms`、错误摘要 |
+| `asr_request_done` / `asr_request_failed` | 最终 `attempts`、`retries`、`status`、`total_elapsed_ms`、`sentences` |
+| `asr_result` | 句数 `sentences` 与字符数 `text_chars`（不写文字） |
+| `session_start` / `session_stop_requested` / `session_stop` | 会话号、模型、接口主机名、音源名称、分段数、请求数、句数、错误数、时长 |
+| `segment_detected` / `segment_recognize_start` / `segment_recognize_done` | 片段起止秒数、时长毫秒、切分原因、队列长度、识别句数与耗时 |
+| `llm_http` / `llm_retry` / `llm_request_done` / `llm_request_failed` | 服务商、模型、用途（`summary_single` / `summary_chunk` / `summary_compress` / `summary_final` / `connection_test`）、`attempts`、`retries`、`status`、`elapsed_ms`、`total_elapsed_ms`、输出字符数或错误摘要 |
+| `notes_generate_start` / `done` / `failed` / `cancelled` | 任务号、转写字数、提示词名称、耗时、输出字符数、错误摘要 |
+| `settings_saved` | ASR 模型、接口主机名、是否已配置 Key（布尔值）、LLM 服务商/模型、提示词名称与字符数 |
+| `selftest_check` / `selftest_done` | 检查项名称、是否通过、耗时；不写检查详情中的识别文字 |
+| `unhandled_exception` / `startup_failed` / `capture_error` 等 | 异常类型与摘要；完整 traceback 仍写入兼容的 `error.log`，同时追加到 `app.log` |
+
+- **明确不记录**：API Key（ASR / 笔记）、`Authorization` 请求头、请求/响应正文、音频字节或 base64/data URI、转写句子全文、提示词全文、模型回复全文、剪贴板或用户输入内容。识别/总结请求里的错误摘要最长 160 字符；`asr_result` 等只写数量。
+- **脱敏兜底**：日志处理器带 `RedactFilter`，即使异常消息中意外出现 `sk-…`、`Bearer …`、`api_key=…` 或 `data:audio/...;base64,...`，也会在写入前替换为 `***REDACTED***`。
+- **示例**（实际行，不含任何密钥/文字内容）：
+
+```text
+2026-12-30 16:04:35 INFO screenscribe.asr event=asr_http purpose=asr audio_ms=14319.2 seg_start=0 attempt=1 max_attempts=2 retry=0 status=200 result=ok elapsed_ms=2171.3
+2026-12-30 16:04:35 INFO screenscribe.asr event=asr_request_done purpose=asr audio_ms=14319.2 seg_start=0 attempts=1 retries=0 status=200 total_elapsed_ms=2176.9
+2026-12-30 16:04:35 INFO screenscribe.asr event=asr_result purpose=asr audio_ms=14319.2 seg_start=0 sentences=3 text_chars=55
+2026-12-30 16:04:35 INFO screenscribe.llm event=llm_request_done provider=自定义 model=mock-chat purpose=connection_test attempts=1 retries=0 status=200 result=ok elapsed_ms=65.1 total_elapsed_ms=65.1 chars=4
+```
+
+- **重试计数**：ASR 对网络错误、超时、HTTP 429、HTTP 5xx 最多重试 2 次（`attempts` 最大 3、`retries` 最大 2）；401/403/404 不重试（`attempts=1, retries=0`）。笔记 LLM 仅在接口提示不支持 `temperature` 时去掉该参数重试一次（`attempts=2, retries=1`），其余错误按一次请求记录。
+- 旧版 `%APPDATA%\ScreenScribe\error.log` 继续保留用于未捕获异常 traceback；相同异常摘要也会进入 `app.log`。日志文件不会自动上传，也不会被放入交付 zip 或 Git 仓库；`SCREENSCRIBE_DATA_DIR` 模式下日志同样重定向。
+
+---
+
 ## 文件位置与数据格式
 
 | 内容 | 位置 |
@@ -257,10 +300,11 @@ $env:DASHSCOPE_API_KEY = "你的 ASR API Key"
 | 转写 Markdown | `{会话ID}_转写.md`：带每句起止时间戳的完整转写 |
 | 笔记 Markdown | `{会话ID}_笔记.md`：仅在已有笔记时存在；清空笔记后该文件会被删除 |
 | 配置文件 | `%APPDATA%\ScreenScribe\config.json`：笔记 API、ASR 接口/模型、窗口位置、自定义提示词等；两个 API Key 仅以 DPAPI 密文保存 |
-| 错误日志 | `%APPDATA%\ScreenScribe\error.log`（仅未捕获异常时写入） |
+| 运行日志（滚动） | `%APPDATA%\ScreenScribe\logs\app.log`（2 MiB × 5：`app.log`、`app.log.1` … `app.log.5`） |
+| 崩溃日志（兼容保留） | `%APPDATA%\ScreenScribe\error.log`（仅未捕获异常时写入完整 traceback；同时写入 `app.log`） |
 
-- 「打开存档目录」按钮会直接在资源管理器中打开 `sessions` 文件夹。
-- 可选环境变量 `SCREENSCRIBE_DATA_DIR`：把配置与存档重定向到指定目录（便于测试或多套配置隔离）。
+- 「打开存档目录」按钮会直接在资源管理器中打开 `sessions` 文件夹；「打开日志目录」按钮打开 `logs` 文件夹。
+- 可选环境变量 `SCREENSCRIBE_DATA_DIR`：把配置、存档与日志重定向到指定目录（便于测试或多套配置隔离）。
 - v1.x 的本地模型历史会话仍可打开，转写 Markdown 会如实标注为「SenseVoice Small（历史本地模型会话）」；新会话使用云端模型名称。
 
 示例转写 Markdown：
@@ -305,6 +349,7 @@ screenscribe/
                     本地能量端点检测 EnergySegmenter、CloudStreamingEngine 采集/分段/识别三线程引擎
   audio.py          音频设备枚举、WASAPI 回环/麦克风回调采集线程
   config.py         AppConfig（笔记 API / 云端 ASR 双配置）、DPAPI 双密钥加密
+  logging_setup.py  统一滚动文件日志（RotatingFileHandler 2 MiB × 5）、RedactFilter 脱敏、log_event 结构化记录
   summarizer.py     OpenAI 兼容客户端、内置/预设/自定义提示词、长文分段总结
   store.py          会话 JSON / 转写 Markdown / 笔记 Markdown（含历史本地会话兼容）
   selftest.py       无界面诊断自检（6 项）
@@ -313,7 +358,7 @@ screenscribe/
 assets/             应用图标、界面小图标、连接测试语音探针 asr_check_zh.wav（2 秒）
 docs/screenshots/   9 张界面截图
 docs/verification/  10 分钟真实云端识别测试报告 ten_minute_test.json
-tests/              68 项单元测试与本地模拟 LLM 服务
+tests/              75 项单元测试与本地模拟 LLM 服务
   test_core.py
   mock_llm.py
 tools/              云端长音频测试、界面自动化、设置流程测试、自检编排、截图、打包脚本
@@ -327,7 +372,7 @@ THIRD_PARTY_NOTICES.md 第三方组件与许可说明
 
 ## 测试与验证
 
-### 10 分钟音频真实云端识别测试（v2.0.0）
+### 10 分钟音频真实云端识别测试（v2.0.0 云端引擎；v2.1.0 仅新增日志，未改变识别请求逻辑）
 
 - **测试音频**：由 Windows SAPI（Microsoft Huihui Desktop）合成 38 段中文课程/技术/协作主题文本，组装为 **600.0 秒（恰好 10 分钟）** 16 kHz 单声道 WAV（约 557 秒语音 + 段落间静音 + 末尾静音）；参考文本 79 句。
 - **测试方式**：`tools/cloud_audio_test.py` 将 WAV 按 40ms 块以 **1.0 倍速（真实时间轴）** 送入与界面相同的 `CloudStreamingEngine`（本地切段 + 真实云端 ASR），**不播放声音、不抢占焦点**；结束后等待全部语音段识别完成。
@@ -347,12 +392,13 @@ THIRD_PARTY_NOTICES.md 第三方组件与许可说明
 
 | 验证 | 结果 |
 | --- | --- |
-| 单元测试 `python -m unittest tests.test_core` | **68 项全部通过**（配置/双密钥/旧配置兼容、文本清洗与英文断句、词级时间戳解析与引号吸收、WAV 编码、能量分段（前导/静音收句/连续切分/flush）、本地 HTTP 桩验证请求形状/长连接复用/401·403·404 不重试/429 重试/400 无语音、三线程引擎事件与致命/非致命错误、存档与历史会话、总结与自定义提示词等） |
+| 单元测试 `python -m unittest tests.test_core` | **75 项全部通过**（在原有 68 项基础上新增 7 项日志测试：日志文件位置与滚动归档、RedactFilter 密钥/令牌/内联音频脱敏、ASR 429→200 记录状态码/耗时/重试次数且不写响应文字与音频、ASR 401 致命错误不重试、网络错误重试耗尽、LLM 状态码/耗时/温度重试日志且不写提示词/转写原文/回复全文、引擎会话/分段元数据日志且不写转写句子） |
 | 主界面流程 `tools/ui_qa.py`（离屏） | 真实回环播放 14 秒中文语音 → 真实云端识别 3 句带时间戳（最大结束 00:00:16）；随后用模拟 LLM 完成笔记生成、编辑自动保存、设置弹窗测试连接与双密钥 DPAPI 保存，全部通过 |
 | 边界流程 `tools/ui_edge_qa.py`（离屏） | 重新生成确认/覆盖、取消保留旧笔记、报错与重试、新一轮确认、空会话丢弃、重启恢复、云端识别状态与设备刷新全部通过 |
 | 云端识别设置 `tools/asr_settings_qa.py`（离屏） | 空 Key 提示 → 点开始自动打开「云端识别」页 → 点「测试识别」真实返回「大家好，欢迎收听。」（约 0.5 秒）→ 保存后自动开始聆听 → ASR Key 密文落盘可解密，全部通过 |
 | 自定义提示词 `tools/prompt_qa.py`（离屏） | 入口直达提示词页、预设切换、改写自动切到自定义、保存后请求携带自定义提示词与边界规则、生成中显示提示词、页脚记录、恢复默认与重新生成，全部通过 |
-| 打包 exe `--self-test`（6 项） | 配置加密、提示词模板、回环采集、**真实云端 ASR（14.32 秒探针 → 3 句，请求 1.02 秒）**、存档回读、模拟笔记 API 全部通过；`FileVersion` / `ProductVersion` 均为 2.0.0；从其他工作目录启动并截图成功 |
+| 打包 exe `--self-test`（6 项） | 配置加密、提示词模板、回环采集、**真实云端 ASR（14.32 秒探针 → 3 句，请求 2.17 秒）**、存档回读、模拟笔记 API 全部通过；`FileVersion` / `ProductVersion` 均为 2.1.0；从其他工作目录启动并截图成功 |
+| 统一滚动日志实测 | 源码自检、界面主流程（真实回环+云端 ASR+模拟笔记 API）与打包 exe 自检/启动均在隔离目录生成 `config/logs/app.log`；日志包含 `asr_http status=200 elapsed_ms=… retry=…`、`asr_request_done attempts=… retries=…`、`llm_request_done … status=200 result=ok elapsed_ms=…`、`notes_generate_done … elapsed_ms=…`、`selftest_done`、`app_start`/`app_exit`；扫描确认不含 API Key、转写文字、`data:audio`/base64 与提示词全文 |
 | 90 秒音频 2 倍速压力测试 | 14 次请求 / 14 句 / 0 错误，响应延迟平均 0.68 秒、最大 2.12 秒 |
 | 依赖清单 | 在全新 Python 3.10 虚拟环境按 `requirements.txt` 安装（仅 numpy、PySide6-Essentials、PyAudioWPatch 及其依赖，已无 sherpa-onnx）并运行 6 项自检，全部通过（云端识别 14.32 秒 → 3 句，耗时 2.54 秒） |
 
@@ -394,7 +440,7 @@ Start-Process -FilePath ".\ScreenScribe.exe" -Wait -ArgumentList @("--self-test"
 ### 已验证
 
 - 云端 ASR 接口使用真实提供的 API Key 完成了 10 分钟音频（600 秒，79 次请求，0 错误，字符相似度 0.9955）与 14 秒回环界面流程测试；密钥未写入仓库、安装包或报告。
-- 打包后的 v2.0.0 exe 通过 6 项自检（含真实云端识别）与启动截图验证；从交付 zip 解压后的 exe 另行复验。
+- 打包后的 v2.1.0 exe 通过 6 项自检（含真实云端识别）与启动截图验证，并从交付 zip 解压后再次复验；自检与启动生成的 `app.log` 已检查包含状态码、耗时、重试次数等事件且不含 Key、音频、转写文字。
 - 笔记生成链路、长文分段与二次压缩、自定义提示词边界规则等通过本地模拟 OpenAI 兼容服务与单元测试验证。
 - HTTP 401 / 403 / 404 / 429 / 5xx、400 空响应、超时、长连接复用等通过本地 HTTP 桩与真实接口探测验证。
 
@@ -421,7 +467,7 @@ Start-Process -FilePath ".\ScreenScribe.exe" -Wait -ArgumentList @("--self-test"
 云端识别以句为单位：检测到约 0.6 秒静音后收句并发送，实测响应平均约 0.8 秒（10 分钟测试）。这能换取更准确的句界与时间戳；本版本不提供逐字实时字幕。
 
 **为什么仓库里没有 `.onnx` 或模型文件？**
-v2.0.0 已改为云端语音识别，不再包含本地模型。程序只使用你在设置中填写的 ASR 接口与 Key。
+v2.x 已改为云端语音识别，不再包含本地模型。程序只使用你在设置中填写的 ASR 接口与 Key。
 
 **测试识别报 HTTP 401 / 404 / 429？**
 401 检查 ASR Key 是否有效；404 检查接口地址与模型名；429 稍后重试或检查额度；界面底部会给出具体错误说明。
@@ -432,8 +478,11 @@ v2.0.0 已改为云端语音识别，不再包含本地模型。程序只使用�
 **为什么停止聆听后要等几秒？**
 停止后程序会把最后一段语音切出来并等待云端返回结果（最多 60 秒），确保不丢最后一句。
 
+**日志在哪里？会记录我的音频或转写内容吗？**
+日志在 `%APPDATA%\ScreenScribe\logs\app.log`（单文件 2 MiB，保留 5 个滚动归档），主界面左侧点「打开日志目录」即可；只记录状态码、耗时、重试次数、片段起止秒数、字符数、错误摘要等元数据，不记录 API Key、音频数据、转写全文、提示词全文或模型回复全文。
+
 **可以完全离线使用吗？**
-v2.0.0 的语音识别与笔记总结都依赖云端接口，不能离线识别。若需离线，请使用 v1.x 的本地模型版本（历史提交）。
+v2.x 的语音识别与笔记总结都依赖云端接口，不能离线识别。若需离线，请使用 v1.x 的本地模型版本（历史提交）。
 
 ---
 

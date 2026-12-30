@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -11,6 +12,7 @@ import time
 import unittest
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -23,6 +25,9 @@ from screenscribe.asr import (
 )
 from screenscribe.config import (
     ASR_DEFAULT_ENDPOINT, ASR_DEFAULT_MODEL, AppConfig, decrypt_secret, encrypt_secret,
+)
+from screenscribe.logging_setup import (
+    get_log_file, log_event, redact_secrets, setup_logging, shutdown_logging,
 )
 from screenscribe.store import (
     LEGACY_LOCAL_LABEL, TranscriptSession, load_session, notes_export_markdown, save_session,
@@ -1060,5 +1065,177 @@ class TestSummarizer(IsolationMixin, unittest.TestCase):
 # ============================================================================
 # 测试入口
 # ============================================================================
+
+
+# ============================================================================
+# 统一滚动文件日志
+# ============================================================================
+class TestLogging(IsolationMixin, unittest.TestCase):
+    def tearDown(self):
+        shutdown_logging()
+        super().tearDown()
+
+    def _read_all(self, log_path) -> str:
+        base = Path(log_path)
+        return "\n".join(p.read_text(encoding="utf-8") for p in sorted(base.parent.glob("app.log*")))
+
+    def test_file_location_rotation_and_redaction(self):
+        path = setup_logging(force=True, max_bytes=1500, backup_count=3)
+        expected = Path(self._tmp.name) / "config" / "logs" / "app.log"
+        self.assertEqual(Path(path), expected)
+        self.assertEqual(get_log_file().resolve(), expected.resolve())
+        log = logging.getLogger("screenscribe.test")
+        log_event(log, logging.INFO, "unit_probe", fake_key="sk-ws-abcdefghijklmnopqrstuvwxyz.0123456789", note="ok")
+        log.info("Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789")
+        log.info("inline audio data:audio/wav;base64,UklGRh4AAABXQVZFZm10IBAAAAABAAEA")
+        for i in range(30):
+            log_event(log, logging.INFO, "filler", i=i, payload="x" * 80)
+        self.assertTrue(expected.is_file())
+        files = sorted(expected.parent.glob("app.log*"))
+        self.assertGreaterEqual(len(files), 2, "应发生滚动")
+        self.assertLessEqual(len(files), 4, "app.log + 最多 3 个备份")
+        self.assertLessEqual(expected.stat().st_size, 1700)
+        all_text = self._read_all(path)
+        self.assertNotIn("sk-ws-abcdefghijklmnopqrstuvwxyz", all_text)
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz0123456789", all_text)
+        self.assertNotIn("UklGRh4AAABXQVZF", all_text)
+        self.assertIn("***REDACTED***", all_text)
+        self.assertIn("event=filler", all_text)
+        self.assertRegex(all_text, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (INFO|WARNING) screenscribe\.")
+        # 第二次调用（未 force）应复用同一处理器，而不是重复添加
+        setup_logging(force=False)
+        self.assertEqual(len([h for h in logging.getLogger("screenscribe").handlers if not isinstance(h, logging.NullHandler)]), 1)
+
+    def test_redact_secrets_patterns(self):
+        s = redact_secrets("Bearer abcdefghijklmnop.key sk-ws-123456789abcdef api_key=mysecret123")
+        self.assertNotIn("abcdefghijklmnop.key", s)
+        self.assertNotIn("sk-ws-123456789abcdef", s)
+        self.assertNotIn("mysecret123", s)
+        self.assertIn("***REDACTED***", s)
+
+    def test_asr_logs_status_elapsed_retries_and_no_content(self):
+        path = setup_logging(force=True)
+        payload = _asr_payload([_tok("重试成功", 100, 600, "。")])
+        stub = self._stub = AsrStub([(429, {"code": "Throttling", "message": "rate limit"}), (200, payload)])
+        secret = "sk-asr-log-secret-123456789"
+        cfg = CloudAsrConfig(endpoint=stub.url, api_key=secret, model="qwen-audio-3.0-asr-flash", timeout=5.0, max_retries=1)
+        wav = wav_bytes_from_float(_tone(1.0))
+        try:
+            with patch("screenscribe.asr.time.sleep"):
+                sents, _ = recognize_wav_bytes(cfg, wav, offset_s=2.0, duration_s=1.0,
+                                               log_ctx={"purpose": "unit_test", "seg_end": 3.0})
+        finally:
+            _close_thread_conn()
+            stub.close()
+        self.assertEqual(sents[0].text, "重试成功。")
+        shutdown_logging()
+        text = Path(path).read_text(encoding="utf-8")
+        for needle in ("event=asr_http", "status=429", "result=retryable", "status=200", "result=ok",
+                       "attempt=1", "attempt=2", "retries=1", "event=asr_retry", "event=asr_request_done",
+                       "attempts=2", "retries=1", "elapsed_ms=", "total_elapsed_ms=", "purpose=unit_test",
+                       "event=asr_result", "sentences=1", "seg_start=2"):
+            self.assertIn(needle, text, f"日志缺少 {needle!r}:\n{text}")
+        self.assertNotIn(secret, text)
+        self.assertNotIn("data:audio/wav", text)
+        self.assertNotIn("UklGR", text)
+        self.assertNotIn("重试成功", text, "响应文字不应写入日志")
+
+    def test_asr_fatal_logged_without_retry(self):
+        path = setup_logging(force=True)
+        stub = AsrStub([(401, {"code": "InvalidApiKey", "message": "Invalid API-key provided.", "request_id": "rid-9"})])
+        secret = "sk-asr-fatal-secret-987654321"
+        cfg = CloudAsrConfig(endpoint=stub.url, api_key=secret, model="qwen-audio-3.0-asr-flash", timeout=5.0, max_retries=2)
+        try:
+            with self.assertRaises(AsrFatalError):
+                recognize_wav_bytes(cfg, wav_bytes_from_float(_tone(0.5)), log_ctx={"purpose": "unit_fatal"})
+        finally:
+            _close_thread_conn()
+            stub.close()
+        self.assertEqual(len(stub.requests), 1)
+        shutdown_logging()
+        text = Path(path).read_text(encoding="utf-8")
+        for needle in ("event=asr_http", "status=401", "result=fatal", "attempt=1", "retry=0",
+                       "event=asr_request_failed", "attempts=1", "retries=0", "result=fatal", "elapsed_ms="):
+            self.assertIn(needle, text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn("sk-asr-", text)
+
+    def test_asr_network_error_logs_without_retry_exhaustion(self):
+        path = setup_logging(force=True)
+        cfg = CloudAsrConfig(endpoint="http://127.0.0.1:9/asr", api_key="sk-net-secret-123456", model="m",
+                             timeout=1.0, max_retries=1)
+        with patch("screenscribe.asr.time.sleep"):
+            with self.assertRaises(AsrError):
+                recognize_wav_bytes(cfg, wav_bytes_from_float(_tone(0.5)), log_ctx={"purpose": "unit_net"})
+        shutdown_logging()
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertIn("event=asr_retry", text)
+        self.assertIn("event=asr_request_failed", text)
+        self.assertIn("attempts=2", text)
+        self.assertIn("retries=1", text)
+        self.assertIn("elapsed_ms=", text)
+        self.assertNotIn("sk-net-secret-123456", text)
+
+    def test_llm_logs_status_elapsed_retries_without_prompt_or_content(self):
+        path = setup_logging(force=True)
+        secret = "sk-llm-log-secret-123456789"
+        mock = MockLLM(delay=0.0, api_key=secret)
+        cfg = LLMConfig("自定义", mock.base_url, "mock-model", secret)
+        marker = "绝对不要记录到日志里的转写原文MARKER"
+        sents = [Sentence(0.0, 1.0, marker)]
+        try:
+            summarize(cfg, sents)                  # 成功：attempts=1, retries=0
+            mock.reject_temperature = True
+            summarize(cfg, sents)                  # 400 -> 去掉 temperature 重试：attempts=2, retries=1
+            mock.reject_temperature = False
+            mock.fail_status = 500
+            with self.assertRaises(SummaryError):
+                summarize(cfg, sents)              # 失败：status=500
+        finally:
+            mock.close()
+        shutdown_logging()
+        text = Path(path).read_text(encoding="utf-8")
+        for needle in ("event=llm_http", "purpose=summary_single", "status=200", "result=ok",
+                       "attempts=1", "retries=0", "elapsed_ms=", "total_elapsed_ms=",
+                       "event=llm_retry", "reason=temperature_unsupported", "attempts=2", "retries=1",
+                       "event=llm_request_failed", "status=500", "event=llm_request_done"):
+            self.assertIn(needle, text, f"日志缺少 {needle!r}:\n{text}")
+        self.assertNotIn(secret, text)
+        self.assertNotIn(marker, text, "转写原文不应写入日志")
+        self.assertNotIn("你是一位严谨的中文笔记整理助手", text, "提示词全文不应写入日志")
+        self.assertNotIn("人工智能在语音识别领域的应用", text, "模型回复全文不应写入日志")
+
+    def test_engine_logs_metadata_not_transcript_or_audio(self):
+        path = setup_logging(force=True)
+        x = np.concatenate([_silence(0.3), _tone(1.0, amp=0.2), _silence(0.9)])
+        events = []
+        holder = {}
+
+        def recog(seg):
+            return [Sentence(round(seg.start_s + 0.1, 3), round(seg.start_s + 0.8, 3), "机密转写句子_SHOULD_NOT_LOG")]
+
+        def factory(source, on_chunk, on_error):
+            cap = FakeCapture([x], on_chunk, on_error)
+            holder["cap"] = cap
+            return cap
+
+        eng = CloudStreamingEngine("http://127.0.0.1:9/asr", "sk-engine-secret-123456", "qwen-audio-3.0-asr-flash",
+                                   emit=lambda n, p=None: events.append((n, p)), capture_factory=factory, recognizer=recog)
+        eng.start(None)
+        self.assertTrue(_wait_for(lambda: any(n == "sentence" for n, _ in events)))
+        eng.stop(timeout=4.0)
+        shutdown_logging()
+        text = Path(path).read_text(encoding="utf-8")
+        for needle in ("event=session_start", "event=segment_detected", "seg_start=", "seg_end=", "duration_ms=",
+                       "reason=silence", "event=segment_recognize_start", "event=segment_recognize_done",
+                       "sentences=1", "event=session_stop_requested", "event=session_stop", "requests=1", "errors=0"):
+            self.assertIn(needle, text, f"日志缺少 {needle!r}:\n{text}")
+        self.assertNotIn("机密转写句子_SHOULD_NOT_LOG", text, "转写句子不应写入日志")
+        self.assertNotIn("sk-engine-secret-123456", text)
+        self.assertNotIn("samples=", text)
+        self.assertNotIn("UklGR", text)
+        self.assertNotIn("data:audio", text)
+
+
 if __name__ == "__main__":
     unittest.main()

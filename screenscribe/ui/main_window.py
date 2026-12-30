@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import base64
 import copy
+import logging
 import os
 import threading
+import time
+import urllib.parse
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QObject, QPointF, QSize, Qt, QTimer, QUrl, Signal
@@ -18,6 +21,7 @@ from .. import APP_NAME, APP_NAME_EN, __version__
 from ..asr import CloudStreamingEngine, Sentence, format_timestamp
 from ..audio import AudioSource, list_sources
 from ..config import ASR_DEFAULT_MODEL, AppConfig
+from ..logging_setup import get_log_dir, get_logger, log_event
 from ..paths import asset_path, documents_dir, session_dir
 from ..store import (
     TranscriptSession, format_chinese_datetime, load_session, notes_export_markdown,
@@ -29,6 +33,8 @@ from .pages import NotesView, TranscriptView
 from .settings_dialog import ConfirmDialog, SettingsDialog
 from .theme import mono_font, repolish, serif_font
 from .widgets import BrandMark, LevelMeter, PulsingDot, Toast
+
+ui_log = get_logger("ui")
 
 
 class TopBar(QWidget):
@@ -224,11 +230,22 @@ class MainWindow(QMainWindow):
         side.addWidget(card)
         side.addSpacing(6)
 
+        link_row = QHBoxLayout()
+        link_row.setContentsMargins(0, 0, 0, 0)
+        link_row.setSpacing(14)
         self.archive_link = QPushButton("打开存档目录", rail)
         self.archive_link.setObjectName("RailLink")
         self.archive_link.setCursor(Qt.PointingHandCursor)
         self.archive_link.clicked.connect(self._open_archive)
-        side.addWidget(self.archive_link, 0, Qt.AlignLeft)
+        self.logs_link = QPushButton("打开日志目录", rail)
+        self.logs_link.setObjectName("RailLink")
+        self.logs_link.setCursor(Qt.PointingHandCursor)
+        self.logs_link.setToolTip("打开日志目录（app.log 及其滚动归档）")
+        self.logs_link.clicked.connect(self._open_logs)
+        link_row.addWidget(self.archive_link)
+        link_row.addWidget(self.logs_link)
+        link_row.addStretch(1)
+        side.addLayout(link_row)
         side.addStretch(1)
 
         self.settings_btn = QPushButton("设置 · API / 云端识别 / 提示词", rail)
@@ -675,6 +692,10 @@ class MainWindow(QMainWindow):
         self._update_notes_empty()
 
     def _on_engine_error(self, message: str):
+        try:
+            log_event(ui_log, logging.WARNING, "ui_engine_error", error=str(message)[:160])
+        except Exception:
+            pass
         self.transcript_view.notice.show_message("云端识别出错：" + message)
         self._toast("识别出错：" + message, 3800)
 
@@ -695,6 +716,13 @@ class MainWindow(QMainWindow):
         except Exception:
             sec = self._live_seconds
         self._live_seconds = max(self._live_seconds, sec)
+        try:
+            log_event(ui_log, logging.INFO, "session_ended",
+                      session_id=(self.session.id if self.session else "-"),
+                      sentences=(len(self.session.sentences) if self.session else 0),
+                      seconds=round(self._live_seconds, 2))
+        except Exception:
+            pass
         if self.session:
             self.session.duration = max(self.session.duration, self._live_seconds)
             self.elapsed_label.setText(format_timestamp(self.session.duration))
@@ -783,6 +811,10 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self._sync_controls()
         self._set_rail_state("正在启动音频采集…", "idle", dot_active=True, dot_color=theme.ACCENT)
+        try:
+            log_event(ui_log, logging.INFO, "session_begin", session_id=self.session.id, source=source.label, model=model)
+        except Exception:
+            pass
 
         self.engine_gen += 1
         gen = self.engine_gen
@@ -803,6 +835,10 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._starting = False
             self.transcript_view.end_live()
+            try:
+                log_event(ui_log, logging.WARNING, "session_start_failed", error=str(e)[:160])
+            except Exception:
+                pass
             self.session = None
             self._refresh_meta()
             self.transcript_view.notice.show_message(f"启动云端识别失败：{e}")
@@ -866,6 +902,17 @@ class MainWindow(QMainWindow):
             self._toast(f"保存设置失败：{e}", 3600)
         if self._has_api():
             self._notes_error = ""
+        try:
+            log_event(ui_log, logging.INFO, "settings_saved",
+                      asr_model=self.cfg.asr_model,
+                      asr_endpoint_host=(urllib.parse.urlsplit(self.cfg.asr_endpoint or "").hostname or ""),
+                      asr_ready=self._asr_ready(),
+                      llm_provider=self.cfg.provider, llm_model=self.cfg.model, llm_ready=self._has_api(),
+                      prompt=self._prompt_label(),
+                      custom_prompt_chars=len(self.cfg.custom_prompt or ""),
+                      chunk_prompt_chars=len(self.cfg.chunk_prompt or ""))
+        except Exception:
+            pass
         self._update_asr_labels()
         self._update_notes_empty()
         self._update_actions()
@@ -917,6 +964,12 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(session_dir())))
         except Exception as e:
             self._toast(f"无法打开存档目录：{e}")
+
+    def _open_logs(self):
+        try:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(get_log_dir())))
+        except Exception as e:
+            self._toast(f"无法打开日志目录：{e}")
 
     def _copy_transcript(self):
         if not (self.session and self.session.sentences):
@@ -1011,6 +1064,18 @@ class MainWindow(QMainWindow):
     def _summary_worker(self, job: int, llm: LLMConfig, sentences: list[Sentence], cancel: threading.Event,
                         custom_prompt: str = "", chunk_prompt: str = "", prompt_name: str = ""):
         bridge = self._summary_bridge
+        started = time.perf_counter()
+        source_chars = sum(len(s.text) for s in sentences)
+
+        def elapsed_ms() -> float:
+            return round((time.perf_counter() - started) * 1000.0, 1)
+
+        try:
+            log_event(ui_log, logging.INFO, "notes_generate_start", job=job, sentences=len(sentences),
+                      source_chars=source_chars, prompt=prompt_name, provider=llm.provider, model=llm.model,
+                      custom_prompt_chars=len(custom_prompt or ""), chunk_prompt_chars=len(chunk_prompt or ""))
+        except Exception:
+            pass
 
         def progress(stage: str, cur: int, total: int):
             bridge.event.emit(job, "progress", (stage, cur, total))
@@ -1018,11 +1083,26 @@ class MainWindow(QMainWindow):
         try:
             md = summarize(llm, sentences, cancel_event=cancel, progress=progress,
                            custom_prompt=custom_prompt, chunk_prompt=chunk_prompt)
+            try:
+                log_event(ui_log, logging.INFO, "notes_generate_done", job=job, chars=len(md),
+                          elapsed_ms=elapsed_ms(), prompt=prompt_name, provider=llm.provider, model=llm.model)
+            except Exception:
+                pass
             bridge.event.emit(job, "done", (md, notes_meta(llm, prompt_name=prompt_name)))
         except SummaryError as e:
             cancelled = cancel.is_set() or str(e) == "已取消生成"
+            try:
+                log_event(ui_log, logging.INFO if cancelled else logging.WARNING, "notes_generate_cancelled" if cancelled else "notes_generate_failed",
+                          job=job, elapsed_ms=elapsed_ms(), prompt=prompt_name, error=str(e)[:160])
+            except Exception:
+                pass
             bridge.event.emit(job, "error", (str(e), cancelled))
         except Exception as e:
+            try:
+                log_event(ui_log, logging.WARNING, "notes_generate_failed", job=job, elapsed_ms=elapsed_ms(),
+                          prompt=prompt_name, error=str(e)[:160])
+            except Exception:
+                pass
             bridge.event.emit(job, "error", (f"生成失败：{e}", cancel.is_set()))
 
     def _on_cancel_generation(self):
@@ -1142,6 +1222,11 @@ class MainWindow(QMainWindow):
     # 关闭
     # =====================================================================
     def closeEvent(self, event):
+        try:
+            log_event(ui_log, logging.INFO, "window_close",
+                      sentences=(len(self.session.sentences) if self.session else 0))
+        except Exception:
+            pass
         try:
             self.notes_view.flush_edits()
         except Exception:

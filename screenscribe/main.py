@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import traceback
+
+from .logging_setup import get_logger, log_event, setup_logging
+
+_log = get_logger("main")
 
 
 def _set_windows_app_id():
@@ -22,6 +27,9 @@ def _write_error_log(text: str) -> str:
         p = config_dir() / "error.log"
         with p.open("a", encoding="utf-8") as f:
             f.write(text + "\n")
+        # 同时写入统一滚动日志（不含任何密钥/local 变量；由 RedactFilter 再做一次脱敏）
+        log_event(_log, logging.ERROR, "traceback_written", crash_log=str(p), chars=len(text))
+        _log.error("traceback_detail\n%s", text)
         return str(p)
     except Exception:
         return ""
@@ -38,6 +46,8 @@ def main(argv=None) -> int:
     args, qt_args = parser.parse_known_args(argv)
 
     from . import APP_NAME_EN, __version__
+    from .paths import config_dir, is_frozen
+
     if args.version:
         try:
             print(f"ScreenScribe {__version__}")
@@ -45,10 +55,19 @@ def main(argv=None) -> int:
             pass
         return 0
 
+    # 统一滚动日志：%APPDATA%\ScreenScribe\logs\app.log（可用 SCREENSCRIBE_DATA_DIR 重定向）
+    log_path = setup_logging()
+
     if args.self_test:
         from .selftest import run_self_test
-        return run_self_test(args.self_test, args.self_test_audio or None)
+        log_event(_log, logging.INFO, "process_start", mode="self_test", version=__version__,
+                  frozen=is_frozen(), log_file=log_path)
+        code = run_self_test(args.self_test, args.self_test_audio or None)
+        log_event(_log, logging.INFO, "process_exit", mode="self_test", code=code)
+        return code
 
+    log_event(_log, logging.INFO, "app_start", version=__version__, frozen=is_frozen(),
+              log_file=log_path, data_dir=str(config_dir()))
     _set_windows_app_id()
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
 
@@ -73,13 +92,15 @@ def main(argv=None) -> int:
 
     def excepthook(exc_type, exc_value, exc_tb):
         text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        log_path = _write_error_log(text)
+        crash_path = _write_error_log(text)
+        log_event(_log, logging.CRITICAL, "unhandled_exception", error_type=getattr(exc_type, "__name__", "Exception"),
+                  error=str(exc_value), crash_log=crash_path)
         try:
             sys.__stderr__.write(text) if sys.__stderr__ else None
         except Exception:
             pass
         try:
-            QMessageBox.critical(None, "声迹遇到问题", "程序遇到未预期的错误，已记录到日志：\n" + (log_path or "（日志写入失败）") + "\n\n" + str(exc_value))
+            QMessageBox.critical(None, "声迹遇到问题", "程序遇到未预期的错误，已记录到日志：\n" + (crash_path or "（日志写入失败）") + "\n\n" + str(exc_value))
         except Exception:
             pass
 
@@ -90,8 +111,9 @@ def main(argv=None) -> int:
         win = MainWindow(cfg)
         win.show()
     except Exception as e:
-        log_path = _write_error_log(traceback.format_exc())
-        QMessageBox.critical(None, "声迹启动失败", f"启动时发生错误：\n{e}\n\n日志：{log_path or '（未写入）'}")
+        crash_path = _write_error_log(traceback.format_exc())
+        log_event(_log, logging.CRITICAL, "startup_failed", error=str(e), crash_log=crash_path)
+        QMessageBox.critical(None, "声迹启动失败", f"启动时发生错误：\n{e}\n\n日志：{crash_path or '（未写入）'}")
         return 1
 
     if args.screenshot:
@@ -108,7 +130,9 @@ def main(argv=None) -> int:
 
         QTimer.singleShot(delay, take_shot)
 
-    return int(app.exec())
+    code = int(app.exec())
+    log_event(_log, logging.INFO, "app_exit", code=code)
+    return code
 
 
 if __name__ == "__main__":
